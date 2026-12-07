@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Convert iPhone HDR photos and videos to SDR, entirely in your browser." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>HDR → SDR Converter</title>
+  </head>
+  <body>
+    <main class="app">
+      <header>
+        <h1>HDR → SDR Converter</h1>
+        <p class="lede">
+          Turn iPhone HDR photos (HEIC) and HDR videos (HEVC, HLG / Dolby Vision) into standard
+          SDR JPEGs and H.264 MP4s. Everything runs in your browser; files never leave your device.
+        </p>
+      </header>
+
+      <section class="settings" aria-label="Settings">
+        <fieldset>
+          <legend>Photos</legend>
+          <label>
+            Format
+            <select id="img-format">
+              <option value="image/jpeg" selected>JPEG</option>
+              <option value="image/png">PNG</option>
+            </select>
+          </label>
+          <label>
+            JPEG quality <output id="img-quality-out">92</output>
+            <input id="img-quality" type="range" min="50" max="100" value="92" />
+          </label>
+          <label class="check">
+            <input id="img-p3" type="checkbox" checked />
+            Convert Display P3 colors to sRGB
+          </label>
+        </fieldset>
+        <fieldset>
+          <legend>Videos</legend>
+          <label>
+            Tone mapping
+            <select id="vid-tonemap">
+              <option value="hable" selected>Hable (filmic)</option>
+              <option value="mobius">Mobius (keeps contrast)</option>
+              <option value="reinhard">Reinhard (soft)</option>
+              <option value="clip">Clip (no curve)</option>
+            </select>
+          </label>
+          <label>
+            Max resolution
+            <select id="vid-res">
+              <option value="0">Original</option>
+              <option value="2160">4K (2160p)</option>
+              <option value="1080" selected>1080p</option>
+              <option value="720">720p</option>
+            </select>
+          </label>
+          <label>
+            Quality
+            <select id="vid-crf">
+              <option value="18">High (bigger file)</option>
+              <option value="21" selected>Balanced</option>
+              <option value="25">Small file</option>
+            </select>
+          </label>
+          <label>
+            Speed
+            <select id="vid-preset">
+              <option value="ultrafast">Fastest</option>
+              <option value="veryfast" selected>Fast</option>
+              <option value="medium">Slow (smaller file)</option>
+            </select>
+          </label>
+        </fieldset>
+      </section>
+
+      <label id="drop" class="drop" tabindex="0">
+        <input id="file-input" type="file" multiple accept="image/*,video/*,.heic,.heif,.mov,.mp4,.m4v" hidden />
+        <strong>Drop photos or videos here</strong>
+        <span>or click to choose files</span>
+      </label>
+
+      <p id="engine-note" class="note" hidden></p>
+
+      <div class="toolbar" id="toolbar" hidden>
+        <button id="download-all" type="button">Download all</button>
+        <button id="clear" type="button" class="secondary">Clear list</button>
+      </div>
+
+      <ul id="queue" class="queue"></ul>
+
+      <footer>
+        <p>
+          Photos: iPhone HDR photos store an SDR image plus a gain map; the converter keeps the SDR
+          image and drops the HDR boost. Videos: HLG and PQ (HDR10) are tone mapped from BT.2020 to
+          BT.709 and re-encoded with H.264. Video conversion is CPU-heavy, so long clips take a while.
+        </p>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
