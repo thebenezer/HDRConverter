@@ -1,6 +1,10 @@
 import './style.css';
 import { convertImage, type ImageOptions } from './image';
-import { convertVideo, multiThreaded, preloadFFmpeg, type VideoOptions } from './video';
+import { buildExif, embedExif, keepFor, readImageMeta, type ImageMeta } from './meta/image-meta';
+import type { MetaMode, MetaReport } from './meta/types';
+import { h, icon, renderChips, renderPanel } from './meta/ui';
+import { readVideoMeta, type VideoMeta } from './meta/video-meta';
+import { convertVideo, multiThreaded, preloadFFmpeg, remuxMetadata, type VideoOptions } from './video';
 
 type Kind = 'image' | 'video';
 type Status = 'queued' | 'working' | 'done' | 'error';
@@ -11,7 +15,20 @@ interface Job {
   kind: Kind;
   status: Status;
   el: HTMLLIElement;
+  metaMode: MetaMode;
+  meta?: ImageMeta | VideoMeta;
+  metaError?: string;
+  metaReady: Promise<void>;
+  /** Converted photo without any metadata; metadata is added per the chosen mode. */
+  pixels?: Blob;
   result?: { blob: Blob; name: string; url: string };
+  /** Metadata read back from the converted file. */
+  outputMeta?: MetaReport;
+  busy?: string;
+  panelOpen: boolean;
+  infoText: string;
+  started: number;
+  elapsed: string;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -20,9 +37,11 @@ const drop = $<HTMLLabelElement>('drop');
 const input = $<HTMLInputElement>('file-input');
 const queueEl = $<HTMLUListElement>('queue');
 const toolbar = $<HTMLDivElement>('toolbar');
+const privacyBar = $<HTMLDivElement>('privacy-bar');
 const engineNote = $<HTMLParagraphElement>('engine-note');
 const qualityInput = $<HTMLInputElement>('img-quality');
 const qualityOut = $<HTMLOutputElement>('img-quality-out');
+const defaultModeSelect = $<HTMLSelectElement>('meta-mode');
 
 qualityInput.addEventListener('input', () => (qualityOut.value = qualityInput.value));
 
@@ -38,12 +57,14 @@ function imageOptions(): ImageOptions {
   };
 }
 
-function videoOptions(): VideoOptions {
+function videoOptions(job: Job): VideoOptions {
   return {
     tonemap: $<HTMLSelectElement>('vid-tonemap').value as VideoOptions['tonemap'],
     maxRes: +$<HTMLSelectElement>('vid-res').value,
     crf: +$<HTMLSelectElement>('vid-crf').value,
     preset: $<HTMLSelectElement>('vid-preset').value as VideoOptions['preset'],
+    metaMode: job.metaMode,
+    metaKeep: (job.meta as VideoMeta | undefined)?.keep ?? { appleTags: {} },
   };
 }
 
@@ -66,36 +87,81 @@ function outputName(file: File, kind: Kind, type: string) {
   return `${base}-SDR.${ext}`;
 }
 
+// --- Adding files ----------------------------------------------------------------
+
 function addFiles(files: Iterable<File>) {
   let addedVideo = false;
   for (const file of files) {
     const kind = detectKind(file);
-    const li = document.createElement('li');
-    li.className = 'job';
-    li.innerHTML = `
-      <div class="thumb"></div>
-      <div class="meta">
-        <div class="name"></div>
-        <div class="detail"></div>
-        <progress max="1" value="0" hidden></progress>
-      </div>
-      <div class="actions"></div>`;
-    li.querySelector('.name')!.textContent = file.name;
+    const li = h(
+      'li',
+      { class: 'job' },
+      h('div', { class: 'thumb' }),
+      h(
+        'div',
+        { class: 'meta' },
+        h('div', { class: 'name' }, file.name),
+        h('div', { class: 'detail' }),
+        h('progress', { max: '1', value: '0', hidden: true }),
+        h('div', { class: 'chips' }),
+      ),
+      h('div', { class: 'actions' }),
+      h('div', { class: 'panel', hidden: true }),
+    );
     queueEl.append(li);
 
     if (!kind) {
       setDetail(li, 'Unsupported file type', 'error');
+      li.querySelector('.chips')!.remove();
       continue;
     }
     if (kind === 'video') addedVideo = true;
-    const job: Job = { id: nextId++, file, kind, status: 'queued', el: li };
+
+    const job: Job = {
+      id: nextId++,
+      file,
+      kind,
+      status: 'queued',
+      el: li,
+      metaMode: defaultModeSelect.value as MetaMode,
+      metaReady: Promise.resolve(),
+      panelOpen: false,
+      infoText: '',
+      started: 0,
+      elapsed: '',
+    };
     jobs.push(job);
+
+    const toggle = h('button', { type: 'button', class: 'secondary meta-toggle', 'aria-expanded': 'false' });
+    toggle.addEventListener('click', () => {
+      job.panelOpen = !job.panelOpen;
+      renderJob(job);
+    });
+    li.querySelector('.actions')!.append(toggle);
+
     setDetail(li, `${kind === 'video' ? 'Video' : 'Photo'} · ${formatBytes(file.size)} · waiting`);
+    job.metaReady = (kind === 'image' ? readImageMeta(file) : readVideoMeta(file))
+      .then((m) => {
+        job.meta = m;
+        // Open the panel straight away when something sensitive is found.
+        if (m.findings.some((f) => f.severity === 'high')) job.panelOpen = true;
+      })
+      .catch((err) => {
+        console.warn(err);
+        job.metaError = err instanceof Error ? err.message : String(err);
+      })
+      .finally(() => {
+        renderJob(job);
+        renderPrivacyBar();
+      });
+    renderJob(job);
   }
   if (addedVideo) preloadFFmpeg();
   toolbar.hidden = jobs.length === 0;
   void runQueue();
 }
+
+// --- Rendering ---------------------------------------------------------------------
 
 function setDetail(li: HTMLElement, text: string, cls?: string) {
   const d = li.querySelector('.detail')!;
@@ -110,6 +176,84 @@ function setProgress(li: HTMLElement, ratio: number | null) {
   if (Number.isNaN(ratio)) p.removeAttribute('value');
   else p.value = ratio;
 }
+
+function renderJob(job: Job) {
+  const li = job.el;
+  const chips = renderChips(job.meta, job.metaError);
+  chips.title = 'Show metadata';
+  chips.addEventListener('click', () => {
+    job.panelOpen = true;
+    renderJob(job);
+  });
+  li.querySelector('.chips')!.replaceWith(chips);
+
+  const toggle = li.querySelector<HTMLButtonElement>('.meta-toggle')!;
+  const count = job.meta?.entries.length;
+  toggle.replaceChildren(
+    `Metadata${count != null ? ` (${count})` : ''}`,
+    icon('chevron', `icon chevron${job.panelOpen ? ' open' : ''}`),
+  );
+  toggle.setAttribute('aria-expanded', String(job.panelOpen));
+
+  const panel = li.querySelector<HTMLDivElement>('.panel')!;
+  panel.hidden = !job.panelOpen;
+  if (job.panelOpen) {
+    // Keep the "All metadata" table open/closed across re-renders.
+    const wasOpen = panel.querySelector('details')?.open;
+    panel.replaceChildren(
+      renderPanel({
+        kind: job.kind === 'image' ? 'photo' : 'video',
+        report: job.meta,
+        error: job.metaError,
+        mode: job.metaMode,
+        output: job.outputMeta,
+        busy: job.busy,
+        onModeChange: (mode) => void changeMode(job, mode),
+      }),
+    );
+    if (wasOpen) panel.querySelector('details')!.open = true;
+  }
+  li.classList.toggle('sensitive', !!job.meta?.findings.some((f) => f.severity === 'high'));
+}
+
+function renderPrivacyBar() {
+  const flagged = jobs.filter((j) => j.meta?.findings.some((f) => f.severity === 'high'));
+  const exposed = flagged.filter((j) => j.metaMode === 'all');
+  if (!flagged.length) {
+    privacyBar.hidden = true;
+    return;
+  }
+  privacyBar.hidden = false;
+  const kinds = new Set(flagged.flatMap((j) => j.meta!.findings.filter((f) => f.severity === 'high').map((f) => f.title.toLowerCase())));
+  const removeBtn = h('button', { type: 'button' }, 'Remove all metadata from every file');
+  removeBtn.addEventListener('click', () => {
+    defaultModeSelect.value = 'strip';
+    for (const j of jobs) void changeMode(j, 'strip');
+  });
+  privacyBar.className = `privacy-bar ${exposed.length ? 'danger' : 'safe'}`;
+  privacyBar.replaceChildren(
+    icon(exposed.length ? 'warn' : 'shield', 'icon big'),
+    h(
+      'div',
+      { class: 'privacy-text' },
+      h(
+        'strong',
+        {},
+        `${flagged.length} of ${jobs.length} file${jobs.length === 1 ? '' : 's'} contain${flagged.length === 1 ? 's' : ''} ${[...kinds].join(', ')}`,
+      ),
+      h(
+        'span',
+        {},
+        exposed.length
+          ? `${exposed.length} will keep it in the converted file.`
+          : 'It will not be included in the converted files.',
+      ),
+    ),
+  );
+  if (exposed.length) privacyBar.append(removeBtn);
+}
+
+// --- Queue -----------------------------------------------------------------------------
 
 async function runQueue() {
   if (running) return;
@@ -127,22 +271,25 @@ async function runQueue() {
 async function runJob(job: Job) {
   job.status = 'working';
   job.el.classList.add('working');
-  const started = performance.now();
+  job.started = performance.now();
+  await job.metaReady;
   try {
     if (job.kind === 'image') {
       const opts = imageOptions();
       setDetail(job.el, 'Converting…');
       setProgress(job.el, NaN);
       const { blob, width, height } = await convertImage(job.file, opts);
-      finish(job, blob, outputName(job.file, 'image', opts.type), `${width}×${height}`, started);
+      job.pixels = blob;
+      job.infoText = `${width}×${height}`;
+      const final = await withImageMetadata(job);
+      await finish(job, final, outputName(job.file, 'image', opts.type));
     } else {
-      const opts = videoOptions();
       setDetail(job.el, 'Loading video engine (first time downloads ~32 MB)…');
       setProgress(job.el, NaN);
       let hdrLabel = '';
       const blob = await convertVideo(
         job.file,
-        opts,
+        videoOptions(job),
         ({ ratio, fps }) => {
           setProgress(job.el, ratio);
           const pct = Math.round(ratio * 100);
@@ -159,7 +306,8 @@ async function runJob(job: Job) {
           setDetail(job.el, `${hdrLabel}Starting…`);
         },
       );
-      finish(job, blob, outputName(job.file, 'video', ''), hdrLabel.replace(/ · $/, ''), started);
+      job.infoText = hdrLabel.replace(/ · $/, '');
+      await finish(job, blob, outputName(job.file, 'video', ''));
     }
   } catch (err) {
     console.error(err);
@@ -171,19 +319,22 @@ async function runJob(job: Job) {
   }
 }
 
-function finish(job: Job, blob: Blob, name: string, info: string, started: number) {
-  const url = URL.createObjectURL(blob);
-  job.result = { blob, name, url };
+async function withImageMetadata(job: Job): Promise<Blob> {
+  const keep = job.meta && keepFor(job.metaMode, (job.meta as ImageMeta).keep);
+  return embedExif(job.pixels!, keep ? buildExif(keep) : null);
+}
+
+async function finish(job: Job, blob: Blob, name: string) {
+  job.elapsed = ((performance.now() - job.started) / 1000).toFixed(1);
   job.status = 'done';
   job.el.classList.remove('working');
   job.el.classList.add('done');
   setProgress(job.el, null);
-  const secs = ((performance.now() - started) / 1000).toFixed(1);
-  setDetail(job.el, `${info} · ${formatBytes(blob.size)} · done in ${secs}s`);
+  await setResult(job, blob, name);
 
   const thumb = job.el.querySelector('.thumb')!;
   const media = job.kind === 'image' ? document.createElement('img') : document.createElement('video');
-  media.src = url;
+  media.src = job.result!.url;
   if (media instanceof HTMLVideoElement) {
     media.muted = true;
     media.playsInline = true;
@@ -195,15 +346,57 @@ function finish(job: Job, blob: Blob, name: string, info: string, started: numbe
   }
   thumb.append(media);
 
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.className = 'button';
-  a.textContent = 'Download';
+  const a = h('a', { class: 'button download', href: job.result!.url, download: name }, 'Download');
   job.el.querySelector('.actions')!.append(a);
 }
 
-// --- Events ------------------------------------------------------------------
+/** Stores a (new) output blob, then re-reads its metadata to show what it really contains. */
+async function setResult(job: Job, blob: Blob, name: string) {
+  const old = job.result?.url;
+  const url = URL.createObjectURL(blob);
+  job.result = { blob, name, url };
+  job.el.querySelectorAll<HTMLAnchorElement | HTMLImageElement | HTMLVideoElement>('a.download, .thumb img, .thumb video').forEach((el) => {
+    if (el instanceof HTMLAnchorElement) el.href = url;
+    else if (job.kind === 'image') el.src = url; // videos keep playing their old URL fine
+  });
+  if (old && job.kind === 'image') URL.revokeObjectURL(old);
+  setDetail(job.el, `${job.infoText} · ${formatBytes(blob.size)} · done in ${job.elapsed}s`);
+  try {
+    job.outputMeta = job.kind === 'image' ? await readImageMeta(blob) : await readVideoMeta(blob);
+  } catch {
+    job.outputMeta = undefined;
+  }
+  renderJob(job);
+  renderPrivacyBar();
+}
+
+async function changeMode(job: Job, mode: MetaMode) {
+  if (job.metaMode === mode || job.busy) return;
+  job.metaMode = mode;
+  renderPrivacyBar();
+  if (job.status !== 'done' || !job.result) {
+    renderJob(job);
+    return;
+  }
+  // Already converted: rewrite the metadata of the output (no re-encode).
+  job.busy = 'Updating the converted file…';
+  renderJob(job);
+  try {
+    const blob =
+      job.kind === 'image'
+        ? await withImageMetadata(job)
+        : await remuxMetadata(job.result.blob, job.file, mode, (job.meta as VideoMeta | undefined)?.keep ?? { appleTags: {} });
+    job.busy = undefined;
+    await setResult(job, blob, job.result.name);
+  } catch (err) {
+    console.error(err);
+    job.busy = `Could not update the metadata: ${err instanceof Error ? err.message : String(err)}`;
+    renderJob(job);
+    job.busy = undefined;
+  }
+}
+
+// --- Events ---------------------------------------------------------------------------
 
 input.addEventListener('change', () => {
   if (input.files) addFiles(input.files);
@@ -257,6 +450,7 @@ $('clear').addEventListener('click', () => {
     if (!jobs.some((j) => j.el === li)) li.remove();
   });
   toolbar.hidden = jobs.length === 0;
+  renderPrivacyBar();
 });
 
 if (!multiThreaded) {

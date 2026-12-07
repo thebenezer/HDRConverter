@@ -1,4 +1,6 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
+import type { MetaMode } from './meta/types';
+import type { VideoKeep } from './meta/video-meta';
 
 // Copied from node_modules into public/ffmpeg by scripts/copy-ffmpeg.mjs.
 const CORE_ST = `/ffmpeg/st-${__FFMPEG_CORE_VERSION__}/`;
@@ -9,6 +11,8 @@ export interface VideoOptions {
   maxRes: number; // short side in px, 0 = keep
   crf: number;
   preset: 'ultrafast' | 'veryfast' | 'medium';
+  metaMode: MetaMode;
+  metaKeep: VideoKeep;
 }
 
 export interface VideoInfo {
@@ -62,6 +66,15 @@ async function resetFFmpeg() {
   const p = ffmpegPromise;
   ffmpegPromise = null;
   if (p) (await p.catch(() => null))?.terminate();
+}
+
+// ffmpeg runs one command at a time and logs go to a single sink, so conversions
+// and metadata rewrites take turns.
+let lock: Promise<unknown> = Promise.resolve();
+function exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  const run = lock.then(fn, fn);
+  lock = run.catch(() => {});
+  return run;
 }
 
 /** Start downloading the ~32 MB ffmpeg core early so the first video starts sooner. */
@@ -143,6 +156,62 @@ function buildFilter(info: VideoInfo, opts: VideoOptions): string {
   return filters.join(',');
 }
 
+/**
+ * ffmpeg arguments that decide which metadata reaches the output.
+ * `input` is the index of the ffmpeg input that holds the original metadata.
+ */
+function metadataArgs(mode: MetaMode, keep: VideoKeep, input = 0): string[] {
+  if (mode === 'all') {
+    // use_metadata_tags keeps Apple's com.apple.quicktime.* keys (location, device…).
+    return [
+      '-map_metadata', String(input),
+      // Don't let the source's QuickTime brand tags turn the MP4 into a "qt" file.
+      '-metadata', 'major_brand=', '-metadata', 'minor_version=', '-metadata', 'compatible_brands=',
+      '-movflags', '+faststart+use_metadata_tags',
+    ];
+  }
+  // Drop global and per-stream tags; bitexact also omits the "Lavf…" encoder tag.
+  const args = ['-map_metadata', '-1', '-map_metadata:s:v', '-1', '-map_metadata:s:a', '-1', '-fflags', '+bitexact'];
+  if (mode === 'strip') return [...args, '-movflags', '+faststart'];
+  if (keep.creationTime) args.push('-metadata', `creation_time=${keep.creationTime}`);
+  for (const [k, v] of Object.entries(keep.appleTags)) args.push('-metadata', `${k}=${v}`);
+  return [...args, '-movflags', '+faststart+use_metadata_tags'];
+}
+
+/**
+ * Rewrites only the metadata of an already converted video (stream copy, fast),
+ * taking the metadata from the original file.
+ */
+export function remuxMetadata(converted: Blob, original: File, mode: MetaMode, keep: VideoKeep): Promise<Blob> {
+  return exclusive(() => remuxMetadataNow(converted, original, mode, keep));
+}
+
+async function remuxMetadataNow(converted: Blob, original: File, mode: MetaMode, keep: VideoKeep): Promise<Blob> {
+  const ffmpeg = await getFFmpeg();
+  const src = `/remux-src-${Date.now()}.mp4`;
+  const out = `/remux-out-${Date.now()}.mp4`;
+  await ffmpeg.writeFile(src, new Uint8Array(await converted.arrayBuffer()));
+  try {
+    return await withMountedFile(ffmpeg, original, async (path) => {
+      const { code, lines } = await runCapturingLogs(ffmpeg, [
+        '-hide_banner', '-nostdin',
+        '-i', src,
+        '-i', path,
+        '-map', '0',
+        '-c', 'copy',
+        ...metadataArgs(mode, keep, 1),
+        '-y', out,
+      ]);
+      if (code !== 0) throw new Error(lines.slice(-2).join(' ') || `ffmpeg exited with code ${code}`);
+      const data = (await ffmpeg.readFile(out)) as Uint8Array;
+      return new Blob([data as BlobPart], { type: 'video/mp4' });
+    });
+  } finally {
+    await ffmpeg.deleteFile(src).catch(() => {});
+    await ffmpeg.deleteFile(out).catch(() => {});
+  }
+}
+
 /** ffmpeg ran but rejected the input (as opposed to crashing). */
 class FFmpegExitError extends Error {}
 
@@ -151,7 +220,17 @@ export interface VideoProgress {
   fps?: number;
 }
 
-export async function convertVideo(
+export function convertVideo(
+  file: File,
+  opts: VideoOptions,
+  onProgress: (p: VideoProgress) => void,
+  onInfo?: (info: VideoInfo) => void,
+  onFallback?: () => void,
+): Promise<Blob> {
+  return exclusive(() => convertVideoNow(file, opts, onProgress, onInfo, onFallback));
+}
+
+async function convertVideoNow(
   file: File,
   opts: VideoOptions,
   onProgress: (p: VideoProgress) => void,
@@ -200,7 +279,6 @@ async function convertVideoOnce(
       '-i', path,
       '-map', '0:v:0',
       ...audioArgs,
-      '-map_metadata', '0',
       '-vf', buildFilter(info, opts),
       '-c:v', 'libx264',
       ...threadArgs,
@@ -211,7 +289,7 @@ async function convertVideoOnce(
       '-color_trc', 'bt709',
       '-colorspace', 'bt709',
       '-color_range', 'tv',
-      '-movflags', '+faststart',
+      ...metadataArgs(opts.metaMode, opts.metaKeep),
       '-y', out,
     ];
 

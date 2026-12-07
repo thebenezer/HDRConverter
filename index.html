@@ -73,6 +73,21 @@
             </select>
           </label>
         </fieldset>
+        <fieldset class="privacy">
+          <legend>Privacy</legend>
+          <label>
+            Metadata in converted files
+            <select id="meta-mode">
+              <option value="strip">Remove all</option>
+              <option value="safe" selected>Keep date &amp; camera only</option>
+              <option value="all">Keep everything</option>
+            </select>
+          </label>
+          <p class="hint">
+            Photos and videos can carry your location, your name, email and device serial numbers.
+            Each file shows what it contains, and you can change this per file.
+          </p>
+        </fieldset>
       </section>
 
       <label id="drop" class="drop" tabindex="0">
@@ -82,6 +97,8 @@
       </label>
 
       <p id="engine-note" class="note" hidden></p>
+
+      <div id="privacy-bar" class="privacy-bar" role="status" hidden></div>
 
       <div class="toolbar" id="toolbar" hidden>
         <button id="download-all" type="button">Download all</button>
@@ -95,6 +112,7 @@
           Photos: iPhone HDR photos store an SDR image plus a gain map; the converter keeps the SDR
           image and drops the HDR boost. Videos: HLG and PQ (HDR10) are tone mapped from BT.2020 to
           BT.709 and re-encoded with H.264. Video conversion is CPU-heavy, so long clips take a while.
+          Metadata is read and removed on your device; the original files are never modified.
         </p>
       </footer>
     </main>
