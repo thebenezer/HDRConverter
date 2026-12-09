@@ -1,10 +1,27 @@
-import { decodeImage, type Img } from './decode';
 import { encode as encodePng } from 'fast-png';
+import {
+  corner,
+  cubicAt,
+  flatten,
+  isCorner,
+  makeCorner,
+  moveAnchor,
+  moveHandle,
+  parseSvg,
+  smoothAnchor,
+  splitSegment,
+  toPathData,
+  type Anchor,
+  type Pt,
+  type Subpath,
+} from './bezier';
+import { decodeImage, type Img } from './decode';
+import { traceMask } from './trace';
 
 /**
  * Alpha prep: builds a greyscale mask from an ID map (one grey value per ID
- * color) plus hand-drawn polygon regions, with an optional reference image
- * overlaid for orientation.
+ * color) plus Bézier paths drawn by hand, traced from ID regions or imported
+ * from SVG. An optional reference image can be overlaid for orientation.
  */
 
 interface PaletteEntry {
@@ -15,15 +32,20 @@ interface PaletteEntry {
 
 interface Path {
   id: number;
-  points: [number, number][]; // image pixel coordinates
+  name: string;
+  subpaths: Subpath[]; // filled together with the even-odd rule
   value: number;
   visible: boolean;
 }
 
-type Tool = 'pick' | 'path' | 'pan';
+type Tool = 'pick' | 'path' | 'trace' | 'pan';
 type BaseView = 'id' | 'alpha';
+type Drag =
+  | { kind: 'anchor' | 'in' | 'out'; path: Path; sub: number; idx: number; moved: boolean }
+  | { kind: 'pen'; anchor: Anchor; sx: number; sy: number };
 
 const MAX_COLORS = 128;
+const MAX_UNDO = 60;
 
 export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -37,6 +59,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const paletteEl = $('prep-palette');
   const paletteNote = $('prep-palette-note');
   const pathsEl = $('prep-paths');
+  const pathsNote = $('prep-paths-note');
   const idName = $('prep-id-name');
   const refName = $('prep-ref-name');
   const refToggle = $<HTMLInputElement>('prep-ref-on');
@@ -46,6 +69,10 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const aaToggle = $<HTMLInputElement>('prep-aa');
   const tolInput = $<HTMLInputElement>('prep-tolerance');
   const tolOut = $('prep-tolerance-out');
+  const traceSimplify = $<HTMLInputElement>('prep-trace-simplify');
+  const traceSimplifyOut = $('prep-trace-simplify-out');
+  const traceSmooth = $<HTMLInputElement>('prep-trace-smooth');
+  const traceMinArea = $<HTMLInputElement>('prep-trace-min');
 
   // --- State ---------------------------------------------------------------------------
 
@@ -57,23 +84,30 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   let alpha: Uint8ClampedArray | null = null;
   let idFileName = 'mask';
   let idImg: Img | null = null;
-  const paths: Path[] = [];
+
+  let paths: Path[] = [];
   let nextPathId = 1;
   let selectedPath = -1; // path id
-  let drawing: [number, number][] | null = null;
+  let selAnchor: { sub: number; idx: number } | null = null;
+  let drawing: Subpath | null = null;
+  let drag: Drag | null = null;
+  const undoStack: string[] = [];
+  const redoStack: string[] = [];
 
   let tool: Tool = 'pick';
   let baseView: BaseView = 'id';
   let scale = 1;
   let offX = 0;
   let offY = 0;
-  let cursor: [number, number] | null = null; // image coords
+  let cursor: Pt | null = null; // image coords
   let spaceDown = false;
 
   const idCanvas = document.createElement('canvas');
   const alphaCanvas = document.createElement('canvas');
   const highlightCanvas = document.createElement('canvas');
   let refCanvas: HTMLCanvasElement | null = null;
+
+  const pathById = (id: number) => paths.find((p) => p.id === id);
 
   // --- Loading ---------------------------------------------------------------------------
 
@@ -101,8 +135,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     width = img.width;
     height = img.height;
     if (sizeChanged) {
-      paths.length = 0;
+      paths = [];
       drawing = null;
+      selectedPath = -1;
+      selAnchor = null;
+      undoStack.length = redoStack.length = 0;
     }
     idImg = img;
     buildPalette(img);
@@ -145,9 +182,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     }
   }
 
+  // --- Palette ---------------------------------------------------------------------------------
+
   /**
    * Finds the ID colors. Rendered ID maps have blended colors on region edges;
-   * small colors are merged into the nearest major color so they follow it.
+   * those are merged into the nearest ID color so they follow it.
    */
   function buildPalette(img: Img) {
     const n = img.width * img.height;
@@ -174,16 +213,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
         nearest.set(rgb, majorIndex.get(rgb)!);
         continue;
       }
-      const r = rgb >> 16,
-        g = (rgb >> 8) & 255,
-        b = rgb & 255;
+      const c = [rgb >> 16, (rgb >> 8) & 255, rgb & 255];
       let best = 0,
         bestD = Infinity;
       palette.forEach((p, i) => {
-        const dr = r - (p.rgb >> 16),
-          dg = g - ((p.rgb >> 8) & 255),
-          db = b - (p.rgb & 255);
-        const d = dr * dr + dg * dg + db * db;
+        const d = dist2(c, [p.rgb >> 16, (p.rgb >> 8) & 255, p.rgb & 255]);
         if (d < bestD) {
           bestD = d;
           best = i;
@@ -266,7 +300,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     const values = palette.map((p) => p.value);
     const out = new Float32Array(n);
     for (let i = 0; i < n; i++) out[i] = values[labels[i]];
-    for (const p of paths) if (p.visible && p.points.length >= 3) fillPolygon(out, p.points, p.value, aaToggle.checked);
+    for (const p of paths) if (p.visible) fillRings(out, flatten(p.subpaths), p.value, aaToggle.checked);
     alpha = new Uint8ClampedArray(n);
     const img = new ImageData(width, height);
     for (let i = 0; i < n; i++) {
@@ -280,17 +314,21 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   }
 
   /**
-   * Scanline polygon fill (even-odd). Crisp mode fills pixels whose centers are
-   * inside; anti-aliased mode uses 4 sub-rows per pixel and exact horizontal coverage.
+   * Scanline fill of polygons with the even-odd rule. Crisp mode fills pixels
+   * whose centers are inside; anti-aliased mode uses 4 sub-rows per pixel and
+   * exact horizontal coverage.
    */
-  function fillPolygon(out: Float32Array, pts: [number, number][], value: number, aa: boolean) {
+  function fillRings(out: Float32Array, rings: Pt[][], value: number, aa: boolean) {
+    rings = rings.filter((r) => r.length >= 3);
+    if (!rings.length) return;
     const sub = aa ? 4 : 1;
     let minY = Infinity,
       maxY = -Infinity;
-    for (const [, y] of pts) {
-      minY = Math.min(minY, y);
-      maxY = Math.max(maxY, y);
-    }
+    for (const r of rings)
+      for (const [, y] of r) {
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
     const y0 = Math.max(0, Math.floor(minY));
     const y1 = Math.min(height - 1, Math.ceil(maxY));
     const cover = new Float32Array(width);
@@ -301,10 +339,12 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       for (let s = 0; s < sub; s++) {
         const y = py + (s + 0.5) / sub;
         xs.length = 0;
-        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
-          const [xa, ya] = pts[j];
-          const [xb, yb] = pts[i];
-          if ((ya <= y && y < yb) || (yb <= y && y < ya)) xs.push(xa + ((y - ya) * (xb - xa)) / (yb - ya));
+        for (const pts of rings) {
+          for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+            const [xa, ya] = pts[j];
+            const [xb, yb] = pts[i];
+            if ((ya <= y && y < yb) || (yb <= y && y < ya)) xs.push(xa + ((y - ya) * (xb - xa)) / (yb - ya));
+          }
         }
         xs.sort((a, b) => a - b);
         for (let k = 0; k + 1 < xs.length; k += 2) {
@@ -349,6 +389,48 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     draw();
   }
 
+  // --- Undo -------------------------------------------------------------------------------------
+
+  const snapshot = () => JSON.stringify({ paths, nextPathId });
+
+  /** Call before every change to paths. */
+  function checkpoint() {
+    undoStack.push(snapshot());
+    if (undoStack.length > MAX_UNDO) undoStack.shift();
+    redoStack.length = 0;
+  }
+
+  function restore(state: string) {
+    const s = JSON.parse(state) as { paths: Path[]; nextPathId: number };
+    paths = s.paths;
+    nextPathId = s.nextPathId;
+    if (!pathById(selectedPath)) selectedPath = -1;
+    selAnchor = null;
+    renderPaths();
+    recompute();
+  }
+
+  function undo() {
+    if (drawing) {
+      drawing.pop();
+      if (!drawing.length) drawing = null;
+      updateHelp();
+      draw();
+      return;
+    }
+    const s = undoStack.pop();
+    if (!s) return;
+    redoStack.push(snapshot());
+    restore(s);
+  }
+
+  function redo() {
+    const s = redoStack.pop();
+    if (!s) return;
+    undoStack.push(snapshot());
+    restore(s);
+  }
+
   // --- Drawing the view -------------------------------------------------------------------
 
   const resizeObserver = new ResizeObserver(() => {
@@ -373,8 +455,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     draw();
   }
 
-  const toScreen = (x: number, y: number): [number, number] => [x * scale + offX, y * scale + offY];
-  const toImage = (sx: number, sy: number): [number, number] => [(sx - offX) / scale, (sy - offY) / scale];
+  const toScreen = (x: number, y: number): Pt => [x * scale + offX, y * scale + offY];
+  const toImage = (sx: number, sy: number): Pt => [(sx - offX) / scale, (sy - offY) / scale];
 
   function draw() {
     const dpr = window.devicePixelRatio || 1;
@@ -392,15 +474,14 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       ctx.globalAlpha = 1;
       ctx.imageSmoothingEnabled = scale < 1;
     }
-    if (selected >= 0 && tool === 'pick') ctx.drawImage(highlightCanvas, 0, 0);
+    if (selected >= 0 && (tool === 'pick' || tool === 'trace')) ctx.drawImage(highlightCanvas, 0, 0);
 
-    // Paths are drawn in screen space so lines stay 1.5 px wide at any zoom.
+    // Paths are drawn in screen space so lines keep their width at any zoom.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (pathsToggle.checked) {
       for (const p of paths) {
-        if (p.points.length < 2) continue;
         const sel = p.id === selectedPath;
-        tracePath(p.points, true);
+        traceSubpaths(p.subpaths);
         ctx.fillStyle = `rgba(${p.value},${p.value},${p.value},0.35)`;
         if (p.visible) ctx.fill('evenodd');
         ctx.lineWidth = sel ? 2.5 : 1.5;
@@ -408,57 +489,174 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
         ctx.setLineDash(p.visible ? [] : [5, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (sel || tool === 'path') drawVertices(p.points, sel ? '#ffd43b' : '#4dabf7');
+        if (sel) drawAnchors(p);
       }
     }
-    if (drawing) {
-      const pts = cursor ? [...drawing, cursor] : drawing;
-      tracePath(pts as [number, number][], false);
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = '#ff6b6b';
-      ctx.stroke();
-      drawVertices(drawing, '#ff6b6b');
-      if (drawing.length >= 3 && cursor && nearFirst(cursor)) {
-        const [sx, sy] = toScreen(...drawing[0]);
-        ctx.beginPath();
-        ctx.arc(sx, sy, 8, 0, Math.PI * 2);
-        ctx.strokeStyle = '#ff6b6b';
-        ctx.stroke();
-      }
-    }
+    if (drawing) drawPen();
   }
 
-  function tracePath(pts: [number, number][], close: boolean) {
+  function traceSubpaths(subpaths: Subpath[]) {
     ctx.beginPath();
-    pts.forEach(([x, y], i) => {
-      const [sx, sy] = toScreen(x, y);
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
-    });
-    if (close) ctx.closePath();
+    for (const sp of subpaths) {
+      if (!sp.length) continue;
+      ctx.moveTo(...toScreen(sp[0].x, sp[0].y));
+      for (let i = 0; i < sp.length; i++) {
+        const a = sp[i];
+        const b = sp[(i + 1) % sp.length];
+        ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(b.inX, b.inY), ...toScreen(b.x, b.y));
+      }
+      ctx.closePath();
+    }
   }
 
-  function drawVertices(pts: [number, number][], color: string) {
-    ctx.fillStyle = color;
-    for (const [x, y] of pts) {
-      const [sx, sy] = toScreen(x, y);
+  /** Anchors of the selected path; handles for the selected anchor and its neighbours. */
+  function drawAnchors(p: Path) {
+    p.subpaths.forEach((sp, si) => {
+      sp.forEach((a, i) => {
+        const isSel = selAnchor?.sub === si && selAnchor.idx === i;
+        const near =
+          selAnchor?.sub === si && (Math.abs(selAnchor.idx - i) <= 1 || Math.abs(selAnchor.idx - i) === sp.length - 1);
+        if (near && !isCorner(a)) drawHandles(a);
+        const [sx, sy] = toScreen(a.x, a.y);
+        ctx.fillStyle = isSel ? '#ffd43b' : '#1c1c21';
+        ctx.strokeStyle = '#ffd43b';
+        ctx.lineWidth = 1.5;
+        if (isCorner(a)) {
+          ctx.fillRect(sx - 3.5, sy - 3.5, 7, 7);
+          ctx.strokeRect(sx - 3.5, sy - 3.5, 7, 7);
+        } else {
+          ctx.beginPath();
+          ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      });
+    });
+  }
+
+  function drawHandles(a: Anchor) {
+    const [ax, ay] = toScreen(a.x, a.y);
+    for (const [hx, hy] of [toScreen(a.inX, a.inY), toScreen(a.outX, a.outY)]) {
+      if (Math.hypot(hx - ax, hy - ay) < 0.5) continue;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(hx, hy);
+      ctx.strokeStyle = 'rgba(255, 212, 59, 0.8)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffd43b';
+      ctx.fill();
+    }
+  }
+
+  function drawPen() {
+    const sp = drawing!;
+    ctx.beginPath();
+    ctx.moveTo(...toScreen(sp[0].x, sp[0].y));
+    for (let i = 1; i < sp.length; i++) {
+      const a = sp[i - 1];
+      const b = sp[i];
+      ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(b.inX, b.inY), ...toScreen(b.x, b.y));
+    }
+    if (cursor && !(drag && drag.kind === 'pen')) {
+      const a = sp[sp.length - 1];
+      const target = sp.length >= 2 && nearFirst(cursor) ? sp[0] : null;
+      const [tx, ty] = target ? [target.x, target.y] : cursor;
+      const [ix, iy] = target ? [target.inX, target.inY] : cursor;
+      ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(ix, iy), ...toScreen(tx, ty));
+    }
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ff6b6b';
+    ctx.stroke();
+    for (const a of sp) {
+      if (!isCorner(a)) drawHandles(a);
+      const [sx, sy] = toScreen(a.x, a.y);
+      ctx.fillStyle = '#ff6b6b';
       ctx.fillRect(sx - 3, sy - 3, 6, 6);
     }
+    if (sp.length >= 2 && cursor && nearFirst(cursor)) {
+      const [sx, sy] = toScreen(sp[0].x, sp[0].y);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ff6b6b';
+      ctx.stroke();
+    }
   }
 
-  function nearFirst(p: [number, number]) {
+  function nearFirst(p: Pt) {
     if (!drawing?.length) return false;
-    const [ax, ay] = toScreen(...drawing[0]);
+    const [ax, ay] = toScreen(drawing[0].x, drawing[0].y);
     const [bx, by] = toScreen(...p);
     return Math.hypot(ax - bx, ay - by) < 9;
+  }
+
+  // --- Hit testing ------------------------------------------------------------------------------
+
+  type Hit = { kind: 'anchor' | 'in' | 'out'; path: Path; sub: number; idx: number };
+
+  /** Handles and anchors of the selected path. */
+  function hitPoint(sx: number, sy: number): Hit | null {
+    const p = pathById(selectedPath);
+    if (!p || !pathsToggle.checked) return null;
+    const r = 7;
+    if (selAnchor) {
+      const sp = p.subpaths[selAnchor.sub];
+      if (sp) {
+        for (const d of [0, -1, 1]) {
+          const idx = (selAnchor.idx + d + sp.length) % sp.length;
+          const a = sp[idx];
+          if (isCorner(a)) continue;
+          for (const kind of ['out', 'in'] as const) {
+            const [hx, hy] = toScreen(kind === 'in' ? a.inX : a.outX, kind === 'in' ? a.inY : a.outY);
+            if (Math.hypot(hx - sx, hy - sy) < r) return { kind, path: p, sub: selAnchor.sub, idx };
+          }
+        }
+      }
+    }
+    for (let si = 0; si < p.subpaths.length; si++) {
+      const sp = p.subpaths[si];
+      for (let i = 0; i < sp.length; i++) {
+        const [ax, ay] = toScreen(sp[i].x, sp[i].y);
+        if (Math.hypot(ax - sx, ay - sy) < r) return { kind: 'anchor', path: p, sub: si, idx: i };
+      }
+    }
+    return null;
+  }
+
+  /** Nearest segment within a few screen px: selected path first, then the others (topmost first). */
+  function hitSegment(sx: number, sy: number): { path: Path; sub: number; seg: number; t: number } | null {
+    if (!pathsToggle.checked) return null;
+    const order = [...paths].reverse().sort((a, b) => (a.id === selectedPath ? -1 : b.id === selectedPath ? 1 : 0));
+    for (const path of order) {
+      let best: { path: Path; sub: number; seg: number; t: number } | null = null;
+      let bestD = 6;
+      path.subpaths.forEach((sp, si) => {
+        for (let i = 0; i < sp.length; i++) {
+          const a = sp[i];
+          const b = sp[(i + 1) % sp.length];
+          for (let k = 0; k <= 32; k++) {
+            const t = k / 32;
+            const [x, y] = toScreen(...cubicAt(a, b, t));
+            const d = Math.hypot(x - sx, y - sy);
+            if (d < bestD) {
+              bestD = d;
+              best = { path, sub: si, seg: i, t };
+            }
+          }
+        }
+      });
+      if (best) return best;
+    }
+    return null;
   }
 
   // --- Interaction ---------------------------------------------------------------------------
 
   let panning: { x: number; y: number; ox: number; oy: number } | null = null;
-  let dragVertex: { path: Path; index: number } | null = null;
 
-  const local = (e: PointerEvent | WheelEvent | MouseEvent): [number, number] => {
+  const local = (e: PointerEvent | WheelEvent | MouseEvent): Pt => {
     const r = canvas.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   };
@@ -475,33 +673,51 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       return;
     }
     if (e.button !== 0) return;
-    const p = toImage(sx, sy);
+    const p = clampPoint(toImage(sx, sy));
 
-    if (tool === 'pick') {
+    if (tool === 'pick' || tool === 'trace') {
       const x = Math.floor(p[0]);
       const y = Math.floor(p[1]);
       if (x < 0 || y < 0 || x >= width || y >= height || !labels) return;
       selectColor(labels[y * width + x], true);
+      if (tool === 'trace') traceRegionAt(x, y);
       return;
     }
 
-    // Path tool
-    if (!drawing) {
-      const hit = hitVertex(sx, sy);
-      if (hit) {
-        dragVertex = hit;
-        selectedPath = hit.path.id;
-        renderPaths();
-        draw();
+    // --- Path tool ---
+    if (drawing) {
+      if (drawing.length >= 2 && nearFirst(p)) {
+        closePath();
         return;
       }
-      drawing = [];
-    }
-    if (drawing.length >= 3 && nearFirst(p)) {
-      closePath();
+      const a = corner(...p);
+      drawing.push(a);
+      drag = { kind: 'pen', anchor: a, sx, sy };
+      updateHelp();
+      draw();
       return;
     }
-    drawing.push(clampPoint(p));
+
+    const hit = hitPoint(sx, sy);
+    if (hit) {
+      checkpoint();
+      selAnchor = { sub: hit.sub, idx: hit.idx };
+      drag = { ...hit, moved: false };
+      draw();
+      return;
+    }
+    const seg = hitSegment(sx, sy);
+    if (seg) {
+      selectPath(seg.path.id);
+      return;
+    }
+    // Start a new path.
+    selectedPath = -1;
+    selAnchor = null;
+    const a = corner(...p);
+    drawing = [a];
+    drag = { kind: 'pen', anchor: a, sx, sy };
+    renderPaths();
     updateHelp();
     draw();
   });
@@ -515,8 +731,23 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       return;
     }
     cursor = clampPoint(toImage(sx, sy));
-    if (dragVertex) {
-      dragVertex.path.points[dragVertex.index] = cursor;
+    if (drag?.kind === 'pen') {
+      // Dragging while placing a point pulls out symmetric curve handles.
+      if (Math.hypot(sx - drag.sx, sy - drag.sy) > 3) {
+        const a = drag.anchor;
+        a.outX = cursor[0];
+        a.outY = cursor[1];
+        a.inX = 2 * a.x - cursor[0];
+        a.inY = 2 * a.y - cursor[1];
+      }
+      draw();
+      return;
+    }
+    if (drag) {
+      const a = drag.path.subpaths[drag.sub][drag.idx];
+      drag.moved = true;
+      if (drag.kind === 'anchor') moveAnchor(a, ...cursor);
+      else moveHandle(a, drag.kind, cursor[0], cursor[1], e.altKey);
       draw();
       return;
     }
@@ -528,10 +759,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       panning = null;
       canvas.classList.remove('grabbing');
     }
-    if (dragVertex) {
-      dragVertex = null;
-      recompute();
+    if (drag && drag.kind !== 'pen') {
+      if (!drag.moved) undoStack.pop(); // a click, not an edit
+      else recompute();
     }
+    drag = null;
   });
 
   canvas.addEventListener('pointerleave', () => {
@@ -539,13 +771,37 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (drawing) draw();
   });
 
-  canvas.addEventListener('dblclick', () => {
-    if (!drawing) return;
-    // The two clicks of a double-click each added a point; drop the duplicate.
-    const last = drawing[drawing.length - 1];
-    const prev = drawing[drawing.length - 2];
-    if (prev && Math.hypot(last[0] - prev[0], last[1] - prev[1]) * scale < 4) drawing.pop();
-    if (drawing.length >= 3) closePath();
+  canvas.addEventListener('dblclick', (e) => {
+    if (tool !== 'path') return;
+    if (drawing) {
+      // The two clicks of a double-click each added a point; drop the duplicate.
+      const last = drawing[drawing.length - 1];
+      const prev = drawing[drawing.length - 2];
+      if (prev && Math.hypot(last.x - prev.x, last.y - prev.y) * scale < 4) drawing.pop();
+      if (drawing.length >= 2) closePath();
+      return;
+    }
+    const [sx, sy] = local(e);
+    const hit = hitPoint(sx, sy);
+    if (hit?.kind === 'anchor') {
+      // Toggle corner ↔ smooth.
+      checkpoint();
+      const sp = hit.path.subpaths[hit.sub];
+      const a = sp[hit.idx];
+      if (isCorner(a)) smoothAnchor(sp, hit.idx);
+      else makeCorner(a);
+      selAnchor = { sub: hit.sub, idx: hit.idx };
+      recompute();
+      return;
+    }
+    const seg = hitSegment(sx, sy);
+    if (seg && seg.path.id === selectedPath) {
+      checkpoint();
+      const idx = splitSegment(seg.path.subpaths[seg.sub], seg.seg, Math.min(0.98, Math.max(0.02, seg.t)));
+      selAnchor = { sub: seg.sub, idx };
+      renderPaths();
+      recompute();
+    }
   });
 
   canvas.addEventListener(
@@ -573,8 +829,20 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       e.preventDefault();
     }
     if (typing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z') {
+      if (e.shiftKey) redo();
+      else undo();
+      e.preventDefault();
+      return;
+    }
+    if (mod && e.key.toLowerCase() === 'y') {
+      redo();
+      e.preventDefault();
+      return;
+    }
     if (drawing) {
-      if (e.key === 'Enter' && drawing.length >= 3) closePath();
+      if (e.key === 'Enter' && drawing.length >= 2) closePath();
       else if (e.key === 'Escape') {
         drawing = null;
         updateHelp();
@@ -588,11 +856,19 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       e.preventDefault();
       return;
     }
-    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedPath > 0) {
-      removePath(selectedPath);
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (selAnchor && selectedPath > 0) removeAnchor();
+      else if (selectedPath > 0) removePath(selectedPath);
+      else return;
       e.preventDefault();
+    } else if (e.key === 'Escape') {
+      selAnchor = null;
+      selectedPath = -1;
+      renderPaths();
+      draw();
     } else if (e.key === 'i' || e.key === 'I') setTool('pick');
     else if (e.key === 'p' || e.key === 'P') setTool('path');
+    else if (e.key === 't' || e.key === 'T') setTool('trace');
     else if (e.key === 'h' || e.key === 'H') setTool('pan');
     else if (e.key === 'f' || e.key === 'F') fit();
   });
@@ -603,30 +879,26 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     }
   });
 
-  function clampPoint([x, y]: [number, number]): [number, number] {
+  function clampPoint([x, y]: Pt): Pt {
     return [Math.min(width, Math.max(0, x)), Math.min(height, Math.max(0, y))];
   }
 
-  function hitVertex(sx: number, sy: number): { path: Path; index: number } | null {
-    if (!pathsToggle.checked) return null;
-    // Prefer the selected path, then the topmost.
-    const order = [...paths].sort((a, b) => (a.id === selectedPath ? -1 : b.id === selectedPath ? 1 : b.id - a.id));
-    for (const path of order) {
-      for (let i = 0; i < path.points.length; i++) {
-        const [vx, vy] = toScreen(...path.points[i]);
-        if (Math.hypot(vx - sx, vy - sy) < 7) return { path, index: i };
-      }
-    }
-    return null;
+  const newValue = () => Math.min(255, Math.max(0, Math.round(+newValueInput.value || 0)));
+
+  function addPath(name: string, subpaths: Subpath[], value = newValue()) {
+    const path: Path = { id: nextPathId++, name, subpaths, value, visible: true };
+    paths.push(path);
+    selectedPath = path.id;
+    selAnchor = null;
+    return path;
   }
 
   function closePath() {
-    if (!drawing || drawing.length < 3) return;
-    const value = Math.min(255, Math.max(0, Math.round(+newValueInput.value || 0)));
-    const path: Path = { id: nextPathId++, points: drawing, value, visible: true };
-    paths.push(path);
-    selectedPath = path.id;
+    if (!drawing || drawing.length < 2) return;
+    checkpoint();
+    addPath(`Path ${nextPathId}`, [drawing]);
     drawing = null;
+    pathsNote.textContent = '';
     updateHelp();
     renderPaths();
     recompute();
@@ -635,8 +907,116 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   function removePath(id: number) {
     const i = paths.findIndex((p) => p.id === id);
     if (i < 0) return;
+    checkpoint();
     paths.splice(i, 1);
-    if (selectedPath === id) selectedPath = -1;
+    if (selectedPath === id) {
+      selectedPath = -1;
+      selAnchor = null;
+    }
+    renderPaths();
+    recompute();
+  }
+
+  function removeAnchor() {
+    const p = pathById(selectedPath);
+    if (!p || !selAnchor) return;
+    checkpoint();
+    const sp = p.subpaths[selAnchor.sub];
+    sp.splice(selAnchor.idx, 1);
+    if (sp.length < 2) p.subpaths.splice(selAnchor.sub, 1);
+    selAnchor = null;
+    if (!p.subpaths.length) {
+      undoStack.pop(); // removePath adds its own checkpoint
+      removePath(p.id);
+      return;
+    }
+    renderPaths();
+    recompute();
+  }
+
+  function selectPath(id: number) {
+    selectedPath = id;
+    selAnchor = null;
+    renderPaths();
+    draw();
+  }
+
+  // --- Auto trace ------------------------------------------------------------------------------
+
+  const traceOptions = () => ({
+    simplify: +traceSimplify.value,
+    smooth: traceSmooth.checked,
+    minArea: Math.max(0, +traceMinArea.value || 0),
+  });
+
+  traceSimplify.addEventListener('input', () => (traceSimplifyOut.textContent = (+traceSimplify.value).toFixed(1)));
+
+  /** Traces the connected region (same ID color, 4-connected) under (x, y). */
+  function traceRegionAt(x: number, y: number) {
+    if (!labels) return;
+    const label = labels[y * width + x];
+    const inside = new Uint8Array(width * height);
+    const stack = [y * width + x];
+    inside[y * width + x] = 1;
+    let minX = x,
+      maxX = x,
+      minY = y,
+      maxY = y;
+    while (stack.length) {
+      const i = stack.pop()!;
+      const px = i % width;
+      const py = (i - px) / width;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+      const nb = [px > 0 ? i - 1 : -1, px < width - 1 ? i + 1 : -1, py > 0 ? i - width : -1, py < height - 1 ? i + width : -1];
+      for (const j of nb) {
+        if (j >= 0 && !inside[j] && labels[j] === label) {
+          inside[j] = 1;
+          stack.push(j);
+        }
+      }
+    }
+    traceIntoPath(inside, minX, minY, maxX, maxY, `Trace ${hex(palette[label].rgb).toUpperCase()}`);
+  }
+
+  /** Traces every region of a palette color. */
+  function traceColor(label: number) {
+    if (!labels) return;
+    const inside = new Uint8Array(width * height);
+    let minX = width,
+      maxX = -1,
+      minY = height,
+      maxY = -1;
+    for (let i = 0; i < labels.length; i++) {
+      if (labels[i] !== label) continue;
+      inside[i] = 1;
+      const px = i % width;
+      const py = (i - px) / width;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    if (maxX < 0) return;
+    traceIntoPath(inside, minX, minY, maxX, maxY, `Trace ${hex(palette[label].rgb).toUpperCase()} (all)`);
+  }
+
+  function traceIntoPath(inside: Uint8Array, minX: number, minY: number, maxX: number, maxY: number, name: string) {
+    const w = maxX - minX + 1;
+    const h = maxY - minY + 1;
+    const crop = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) crop.set(inside.subarray((minY + y) * width + minX, (minY + y) * width + minX + w), y * w);
+    const subpaths = traceMask(crop, w, h, traceOptions(), minX, minY);
+    if (!subpaths.length) {
+      pathsNote.textContent = 'Nothing to trace (the region is smaller than “Ignore below”).';
+      return;
+    }
+    checkpoint();
+    addPath(name, subpaths);
+    const anchors = subpaths.reduce((n, sp) => n + sp.length, 0);
+    pathsNote.textContent = `Traced ${subpaths.length} outline${subpaths.length === 1 ? '' : 's'} with ${anchors} points.`;
     renderPaths();
     recompute();
   }
@@ -660,6 +1040,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   pathsToggle.addEventListener('change', draw);
   aaToggle.addEventListener('change', recompute);
   $('prep-fit').addEventListener('click', fit);
+  $('prep-undo').addEventListener('click', undo);
+  $('prep-redo').addEventListener('click', redo);
 
   function setTool(t: Tool) {
     tool = t;
@@ -671,15 +1053,17 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   }
 
   function updateHelp() {
-    const nav = 'Scroll to zoom · Space+drag or right-drag to pan · F to fit.';
+    const nav = 'Scroll to zoom · Space+drag or right-drag to pan · F to fit · Ctrl+Z undo.';
     const text =
       tool === 'pick'
         ? 'Click a region to select its ID color, then set its grey value in the list.'
-        : tool === 'path'
-          ? drawing
-            ? `Click to add points (${drawing.length}). Close by clicking the first point, double-clicking or Enter. Backspace removes the last point, Esc cancels.`
-            : 'Click to start a path. Drag a vertex to move it. Paths are filled on top of the ID colors, later paths on top.'
-          : 'Drag to pan.';
+        : tool === 'trace'
+          ? 'Click a region to trace its outline into a new path (same color, connected area). Use “Trace” in the color list to outline every region of a color.'
+          : tool === 'path'
+            ? drawing
+              ? `Click for a corner, click and drag for a curve (${drawing.length} points). Close by clicking the first point, double-clicking or Enter. Backspace removes the last point, Esc cancels.`
+              : 'Click to start a path (drag for curves). Click a path to select it; drag points or handles (Alt: break the handles). Double-click a point: corner ↔ smooth. Double-click a line: add a point. Delete removes the selected point.'
+            : 'Drag to pan.';
     helpEl.textContent = `${text} ${nav}`;
   }
 
@@ -748,6 +1132,16 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       pct.className = 'palette-pct';
       const share = (p.count / total) * 100;
       pct.textContent = share >= 0.1 ? `${share.toFixed(1)}%` : '<0.1%';
+      const trace = document.createElement('button');
+      trace.type = 'button';
+      trace.className = 'link-button trace-btn';
+      trace.textContent = 'Trace';
+      trace.title = 'Outline every region of this color as a new path';
+      trace.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectColor(i);
+        traceColor(i);
+      });
       row.append(
         sw,
         label,
@@ -756,10 +1150,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
           p.value = v;
           scheduleRecompute();
         }),
+        trace,
       );
       const select = () => {
         if (selected !== i) selectColor(i);
-        if (tool !== 'pick') setTool('pick');
+        if (tool !== 'pick' && tool !== 'trace') setTool('pick');
       };
       row.addEventListener('click', select);
       row.addEventListener('keydown', (e) => {
@@ -791,11 +1186,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (!paths.length) {
       const li = document.createElement('li');
       li.className = 'hint';
-      li.textContent = 'No paths yet. Choose “Draw path” and click on the image.';
+      li.textContent = 'No paths yet. Draw one, trace a region, or import an SVG.';
       pathsEl.append(li);
       return;
     }
-    paths.forEach((p, i) => {
+    paths.forEach((p) => {
       const li = document.createElement('li');
       li.className = `path-row${p.id === selectedPath ? ' active' : ''}`;
       const vis = document.createElement('input');
@@ -803,17 +1198,19 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       vis.checked = p.visible;
       vis.title = 'Apply this path';
       vis.addEventListener('change', () => {
+        checkpoint();
         p.visible = vis.checked;
         recompute();
       });
       const name = document.createElement('button');
       name.type = 'button';
-      name.className = 'link-button';
-      name.textContent = `Path ${i + 1} · ${p.points.length} pts`;
+      name.className = 'link-button path-name';
+      const pts = p.subpaths.reduce((n, sp) => n + sp.length, 0);
+      name.textContent = `${p.name} · ${pts} pts${p.subpaths.length > 1 ? ` · ${p.subpaths.length} parts` : ''}`;
+      name.title = name.textContent;
       name.addEventListener('click', () => {
-        selectedPath = p.id;
-        renderPaths();
-        draw();
+        selectPath(p.id);
+        if (tool !== 'path') setTool('path');
       });
       const del = document.createElement('button');
       del.type = 'button';
@@ -832,6 +1229,55 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       pathsEl.append(li);
     });
   }
+
+  // --- SVG import / export ------------------------------------------------------------------------
+
+  $('prep-svg-export').addEventListener('click', () => {
+    if (!width || !paths.length) {
+      pathsNote.textContent = 'There are no paths to export.';
+      return;
+    }
+    const body = paths
+      .map((p) => {
+        const g = `rgb(${p.value},${p.value},${p.value})`;
+        const name = p.name.replace(/[<>&"]/g, '');
+        return `  <path data-name="${name}" data-value="${p.value}" fill="${g}" fill-rule="evenodd"${p.visible ? '' : ' display="none"'} d="${toPathData(p.subpaths)}"/>`;
+      })
+      .join('\n');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">\n${body}\n</svg>\n`;
+    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${idFileName}-paths.svg`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  });
+
+  $<HTMLInputElement>('prep-svg-file').addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    if (!width) {
+      pathsNote.textContent = 'Load an ID map first, so the SVG can be placed on it.';
+      return;
+    }
+    try {
+      const { shapes, warnings } = parseSvg(await file.text(), width, height);
+      if (!shapes.length) {
+        pathsNote.textContent = 'No shapes found in that SVG.';
+        return;
+      }
+      checkpoint();
+      shapes.forEach((s, i) => addPath(`SVG ${i + 1}`, s.subpaths, s.value ?? newValue()));
+      pathsNote.textContent = `Imported ${shapes.length} shape${shapes.length === 1 ? '' : 's'} from ${file.name}.${warnings.length ? ' ' + warnings.join(' ') : ''}`;
+      if (tool !== 'path') setTool('path');
+      renderPaths();
+      recompute();
+    } catch (err) {
+      pathsNote.textContent = `Could not import: ${err instanceof Error ? err.message : err}`;
+    }
+  });
 
   // --- Output -------------------------------------------------------------------------------------
 

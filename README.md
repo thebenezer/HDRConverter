@@ -62,10 +62,26 @@ Builds the greyscale alpha from an **ID map**:
   sets the tolerance (0 lists every exact color).
 - **Pick color** (I): click a region to select its ID color, highlighted in magenta, then
   set its grey value (0–255). Shortcuts: All 0, All 255, Only selected.
-- **Draw path** (P): click to add points; click the first point, double-click or press
-  Enter to close. Backspace removes the last point, Esc cancels. Drag a vertex to move
-  it. Each path fills its area with its own grey value on top of the ID colors, later
-  paths on top. Edges are crisp (pixel centers) unless "Anti-aliased edges" is on.
+- **Draw path** (P), a Bézier pen: click for a corner point, click and drag for a smooth
+  point with curve handles. Click the first point, double-click or press Enter to close;
+  Backspace removes the last point, Esc cancels.
+  Editing (Draw path tool): click a path's outline to select it, drag points or their
+  handles (handles stay mirrored; hold Alt to move one on its own), double-click a point
+  to switch corner ↔ smooth, double-click a line to insert a point, Delete removes the
+  selected point (or the whole path when no point is selected).
+  Each path fills its area with its own grey value on top of the ID colors, later paths
+  on top; subpaths (holes) use the even-odd rule. Edges are crisp (pixel centers) unless
+  "Anti-aliased edges" is on.
+- **Trace color** (T): click a region to outline it (the connected area of that ID color)
+  as a new editable path. "Trace" in the color list outlines every region of that color,
+  holes included. Options: *Simplify* (how far the outline may stray from the pixel edge;
+  0 = exact staircase outline, which fills back pixel-for-pixel), *Smooth curves* (fit
+  Bézier curves, sharp turns stay corners) and *Ignore below* (skip specks).
+- **Import / Export SVG**: paths are saved as `<path>` elements in image pixel
+  coordinates with their grey value (`data-value` and `fill`). Imported SVGs are scaled
+  from their viewBox to the ID map; path, polygon, polyline, rect, circle and ellipse are
+  read (arcs become straight lines).
+- **Undo / redo** for path edits: Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y.
 - **Reference**: upload the original image to overlay it, with a toggle and an opacity
   slider. It is only for display and never affects the output.
 - View the ID map or the alpha result; zoom with the wheel, pan with Space+drag,

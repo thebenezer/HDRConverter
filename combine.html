@@ -60,6 +60,7 @@
               <div class="segmented" role="radiogroup" aria-label="Tool">
                 <label title="Pick an ID color (I)"><input type="radio" name="prep-tool" value="pick" checked /><span>Pick color</span></label>
                 <label title="Draw a path (P)"><input type="radio" name="prep-tool" value="path" /><span>Draw path</span></label>
+                <label title="Auto-trace a region's outline (T)"><input type="radio" name="prep-tool" value="trace" /><span>Trace color</span></label>
                 <label title="Pan (H, or hold Space)"><input type="radio" name="prep-tool" value="pan" /><span>Pan</span></label>
               </div>
               <div class="segmented" role="radiogroup" aria-label="Show">
@@ -71,6 +72,8 @@
               <label class="inline-check"><input type="checkbox" id="prep-paths-on" checked /> Paths</label>
               <span class="toolbar-spacer"></span>
               <span id="prep-zoom" class="hint"></span>
+              <button type="button" id="prep-undo" class="secondary" title="Undo (Ctrl+Z)">Undo</button>
+              <button type="button" id="prep-redo" class="secondary" title="Redo (Ctrl+Shift+Z)">Redo</button>
               <button type="button" id="prep-fit" class="secondary">Fit</button>
             </div>
             <div class="prep-canvas-wrap" id="prep-wrap">
@@ -117,11 +120,22 @@
             <section class="prep-section">
               <div class="prep-section-head">
                 <h3>Paths</h3>
+                <div class="prep-section-tools">
+                  <label class="link-button" title="Import shapes from an SVG file">Import SVG<input type="file" id="prep-svg-file" accept=".svg,image/svg+xml" hidden /></label>
+                  <button type="button" class="link-button" id="prep-svg-export">Export SVG</button>
+                </div>
               </div>
               <div class="path-options">
                 <label>New path value <input type="number" id="prep-new-value" min="0" max="255" value="255" /></label>
                 <label class="inline-check"><input type="checkbox" id="prep-aa" /> Anti-aliased edges</label>
               </div>
+              <div class="trace-options">
+                <span class="trace-title">Auto-trace</span>
+                <label title="How far the outline may deviate from the pixel edge, in pixels">Simplify <input type="range" id="prep-trace-simplify" min="0" max="4" step="0.1" value="1" /> <output id="prep-trace-simplify-out">1.0</output> px</label>
+                <label class="inline-check" title="Fit smooth Bézier curves; sharp turns stay corners"><input type="checkbox" id="prep-trace-smooth" checked /> Smooth curves</label>
+                <label title="Skip specks smaller than this many pixels">Ignore below <input type="number" id="prep-trace-min" min="0" value="8" /> px²</label>
+              </div>
+              <p class="hint" id="prep-paths-note" aria-live="polite"></p>
               <ol class="paths" id="prep-paths"></ol>
             </section>
 
