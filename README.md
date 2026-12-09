@@ -32,6 +32,27 @@ and ICC for photos via [`exifr`](https://github.com/MikeKovarik/exifr); QuickTim
 - After every change the converted file is read again, and the panel reports what it
   really contains.
 
+## Texture Packer (experiment) — `combine.html`
+
+A second page that packs four images into one RGBA PNG:
+
+| Pixel | R | G | B | A |
+| --- | --- | --- | --- | --- |
+| Object (mask > threshold, default 0) | Reflection R | Reflection G | Reflection B | Mask value (at least 1) |
+| Background | 0 | Background GI | Background caustics | 0 |
+
+To unpack: `A > 0` means object, so the color is `RGB`; otherwise GI is `G` and caustics is `B`.
+
+- Inputs don't need an alpha channel. The mask uses the alpha channel when the image has
+  one, otherwise luminance; GI and caustics use luminance. Each can be switched to a
+  specific channel.
+- PNGs are decoded and encoded with [`fast-png`](https://github.com/image-js/fast-png),
+  not a canvas: a canvas premultiplies alpha, which would erase the GI and caustics data
+  stored where alpha is 0. No color management is applied; values are copied as-is.
+- 8-bit or 16-bit output. Object pixels always get alpha ≥ 1, so a faint mask value never
+  rounds down to 0 and gets read as background.
+- All images must have the same size.
+
 ## Develop
 
 ```bash

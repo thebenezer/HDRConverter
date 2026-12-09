@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 
 const version = (pkg: string) =>
@@ -23,5 +24,14 @@ export default defineConfig({
   server: { headers: isolationHeaders },
   preview: { headers: isolationHeaders },
   // heic-to (libheif in wasm, ~3 MB) is a lazily loaded chunk.
-  build: { chunkSizeWarningLimit: 3500 },
+  build: {
+    chunkSizeWarningLimit: 3500,
+    // Multi-page app: each HTML file is its own entry.
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        combine: fileURLToPath(new URL('./combine.html', import.meta.url)),
+      },
+    },
+  },
 });

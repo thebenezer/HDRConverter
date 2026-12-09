@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Pack reflection, background GI, caustics and alpha into one RGBA texture, locally in your browser." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>Texture Packer (experiment)</title>
+  </head>
+  <body>
+    <main class="app wide">
+      <nav class="site-nav" aria-label="Pages">
+        <a href="./">HDR → SDR Converter</a>
+        <a href="./combine.html" aria-current="page">Texture Packer</a>
+      </nav>
+
+      <header>
+        <h1>Texture Packer <span class="badge-exp">Experiment</span></h1>
+        <p class="lede">
+          Combines four images into one RGBA PNG. Pixels where the mask is above 0 are the
+          <strong>object</strong>; everything else is <strong>background</strong>. Runs locally; nothing is uploaded.
+        </p>
+      </header>
+
+      <section class="layout" aria-label="Channel layout">
+        <table class="layout-table">
+          <thead>
+            <tr><th></th><th>R</th><th>G</th><th>B</th><th>A</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Object <small>(mask &gt; 0)</small></th>
+              <td class="c-refl">Reflection R</td>
+              <td class="c-refl">Reflection G</td>
+              <td class="c-refl">Reflection B</td>
+              <td class="c-alpha" rowspan="2">Mask value<br /><small>(0 only for background)</small></td>
+            </tr>
+            <tr>
+              <th scope="row">Background <small>(mask = 0)</small></th>
+              <td class="c-zero">0</td>
+              <td class="c-gi">Background GI</td>
+              <td class="c-caus">Background caustics</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="hint">
+          To unpack: <code>A &gt; 0</code> → object color is <code>RGB</code>; otherwise GI is <code>G</code> and caustics is <code>B</code>.
+        </p>
+      </section>
+
+      <p class="hint drop-all-hint">
+        Tip: drop all four files on the page at once. They are assigned by name
+        (<code>refl</code>, <code>gi</code>, <code>caus</code>, <code>alpha</code>/<code>mask</code>).
+      </p>
+
+      <section class="slots" id="slots" aria-label="Inputs"></section>
+
+      <section class="output" id="output" hidden>
+        <div class="output-head">
+          <h2>Packed texture</h2>
+          <div class="output-actions">
+            <label>
+              Bit depth
+              <select id="depth">
+                <option value="8" selected>8-bit</option>
+                <option value="16">16-bit</option>
+              </select>
+            </label>
+            <input id="filename" type="text" value="packed.png" aria-label="File name" />
+            <button id="download" type="button">Download PNG</button>
+          </div>
+        </div>
+        <p id="stats" class="hint"></p>
+        <div class="views" id="views" role="tablist" aria-label="Preview"></div>
+        <div class="preview-wrap">
+          <canvas id="preview"></canvas>
+        </div>
+      </section>
+
+      <p id="error" class="error-box" role="alert" hidden></p>
+    </main>
+    <script type="module" src="/src/combine/main.ts"></script>
+  </body>
+</html>
