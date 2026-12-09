@@ -62,17 +62,22 @@ Builds the greyscale alpha from an **ID map**:
   sets the tolerance (0 lists every exact color).
 - **Pick color** (I): click a region to select its ID color, highlighted in magenta, then
   set its grey value (0–255). Shortcuts: All 0, All 255, Only selected.
-- **Draw path** (P), a Bézier pen: click for a corner point, click and drag for a smooth
-  point with curve handles. Click the first point, double-click or press Enter to close;
-  Backspace removes the last point, Esc cancels.
-  Editing (Draw path tool): click a path's outline to select it, drag points or their
-  handles (handles stay mirrored; hold Alt to move one on its own), double-click a point
-  to switch corner ↔ smooth, double-click a line to insert a point, Delete removes the
-  selected point (or the whole path when no point is selected).
+- **Pen** (P), a Bézier pen: click for a corner point, click and drag for a smooth point
+  with curve handles. Click the first point, double-click or press Enter to close;
+  Backspace removes the last point, Esc cancels. When not drawing, hovering a path's
+  line shows a "+": click there to add a point (and drag right away to move it).
+- **Select** (V): click a point to select it, Shift-click to add or remove points, drag
+  on empty space to box-select points (across paths), click a line or inside a shape to
+  select the whole path, Ctrl/Cmd+A selects all points. Drag to move the selection
+  (Shift keeps it horizontal/vertical), arrow keys nudge by 1 px (Shift: 10 px). Drag a
+  handle to bend a curve (handles stay mirrored; Alt moves one on its own).
+  Double-click a line to add a point, a point to switch corner ↔ smooth. Delete removes
+  the selected points. A floating bar acts on the selection: Corner, Smooth,
+  "Add N points" (halfway between neighbouring selected points) and Delete.
   Each path fills its area with its own grey value on top of the ID colors, later paths
   on top; subpaths (holes) use the even-odd rule. Edges are crisp (pixel centers) unless
-  "Anti-aliased edges" is on.
-- **Trace color** (T): click a region to outline it (the connected area of that ID color)
+  "Anti-aliased edges" is on. The eye icon in the path list turns a path off.
+- **Trace** (T): click a region to outline it (the connected area of that ID color)
   as a new editable path. "Trace" in the color list outlines every region of that color,
   holes included. Options: *Simplify* (how far the outline may stray from the pixel edge;
   0 = exact staircase outline, which fills back pixel-for-pixel), *Smooth curves* (fit

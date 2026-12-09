@@ -43,7 +43,7 @@ const slots: Slot[] = [
   {
     id: 'reflection',
     title: 'Reflection',
-    role: 'Object only → RGB',
+    role: 'Object → RGB',
     required: true,
     match: /refl/i,
     el: null!,
@@ -51,7 +51,7 @@ const slots: Slot[] = [
   {
     id: 'gi',
     title: 'Background GI',
-    role: 'Background only → G',
+    role: 'Bg → G',
     required: false,
     match: /(^|[^a-z])gi([^a-z]|$)|global|illum/i,
     channel: { value: 'lum', options: CHANNEL_OPTIONS },
@@ -60,7 +60,7 @@ const slots: Slot[] = [
   {
     id: 'caustics',
     title: 'Background caustics',
-    role: 'Background only → B',
+    role: 'Bg → B',
     required: false,
     match: /caus/i,
     channel: { value: 'lum', options: CHANNEL_OPTIONS },
@@ -69,7 +69,7 @@ const slots: Slot[] = [
   {
     id: 'mask',
     title: 'Alpha mask',
-    role: 'Splits object / background → A',
+    role: 'Split → A',
     required: true,
     match: /alpha|mask|matte/i,
     channel: { value: 'auto', options: [['auto', 'Auto'], ...CHANNEL_OPTIONS] },
@@ -108,6 +108,16 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: 
   return e;
 }
 
+function ICON(id: string, cls = 'icon') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#${id}`);
+  svg.append(use);
+  return svg;
+}
+
 function renderSlot(slot: Slot) {
   const root = slot.el;
   root.replaceChildren();
@@ -115,8 +125,9 @@ function renderSlot(slot: Slot) {
   root.dataset.slot = slot.id;
 
   const head = el('div', 'slot-head');
-  head.append(el('strong', '', slot.title), el('span', 'slot-role', slot.role));
-  if (!slot.required) head.append(el('span', 'slot-optional', 'optional'));
+  const title = el('div', 'slot-title');
+  title.append(el('strong', '', slot.title));
+  head.append(title, el('span', `slot-role role-${slot.id}`, slot.role));
   root.append(head);
 
   const input = el('input');
@@ -153,34 +164,42 @@ function renderSlot(slot: Slot) {
   if (slot.img) {
     const thumb = el('canvas', 'slot-thumb');
     drawThumb(thumb, slot.img);
-    zone.append(thumb);
+    zone.append(thumb, el('span', 'slot-replace', 'Replace'));
   } else {
-    zone.append(el('span', 'slot-empty', slot.loading ? 'Loading…' : 'Drop image or click'));
+    const empty = el('span', 'slot-empty');
+    empty.append(ICON('i-upload', 'icon big'), el('span', '', slot.loading ? 'Loading…' : 'Drop image or click'));
+    if (!slot.required && !slot.loading) empty.append(el('span', 'slot-optional', 'Optional'));
+    zone.append(empty);
   }
   root.append(zone);
 
   if (slot.file) {
     const info = el('div', 'slot-info');
-    info.append(el('div', 'slot-name', slot.file.name));
+    const text = el('div', 'slot-text');
+    text.append(el('div', 'slot-name', slot.file.name));
     if (slot.img) {
-      const meta = `${slot.img.width}×${slot.img.height} · ${slot.img.format}${slot.img.hasAlpha ? ' · has alpha' : ''}`;
-      info.append(el('div', 'slot-meta', meta));
+      const meta = `${slot.img.width}×${slot.img.height} · ${slot.img.format}${slot.img.hasAlpha ? ' · alpha' : ''}`;
+      text.append(el('div', 'slot-meta', meta));
     }
-    const remove = el('button', 'link-button', 'Remove');
+    const remove = el('button', 'icon-btn small');
     remove.type = 'button';
+    remove.title = 'Remove';
+    remove.setAttribute('aria-label', `Remove ${slot.title}`);
+    remove.append(ICON('i-x'));
     remove.addEventListener('click', () => {
       slot.file = slot.img = slot.error = undefined;
       renderSlot(slot);
       update();
     });
-    info.append(remove);
+    info.append(text, remove);
     root.append(info);
   }
   if (slot.error) root.append(el('p', 'slot-error', slot.error));
 
   if (slot.channel) {
+    const opts = el('div', 'slot-options');
     const label = el('label', 'slot-option');
-    label.append(slot.id === 'mask' ? 'Mask from ' : 'Use channel ');
+    label.append(el('span', '', slot.id === 'mask' ? 'Mask from' : 'Channel'));
     const select = el('select');
     for (const [value, text] of slot.channel.options) {
       const opt = el('option', '', text);
@@ -194,25 +213,11 @@ function renderSlot(slot: Slot) {
       update();
     });
     label.append(select);
-    root.append(label);
+    opts.append(label);
 
     if (slot.id === 'mask') {
-      const make = el('button', 'link-button', 'Create from an ID map…');
-      make.type = 'button';
-      make.addEventListener('click', () => {
-        const prep = document.getElementById('prep') as HTMLDetailsElement;
-        prep.open = true;
-        prep.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      });
-      root.append(make);
-      if (!slot.img && slot.channel.value === 'auto') {
-        root.append(el('p', 'hint', 'Auto: the alpha channel if the image has one, otherwise luminance.'));
-      } else if (slot.img && slot.channel.value === 'auto') {
-        const used = resolveMaskChannel(slot.img, 'auto') === 'a' ? 'alpha channel' : 'luminance (no alpha channel)';
-        root.append(el('p', 'hint', `Using ${used}.`));
-      }
-      const t = el('label', 'slot-option nowrap');
-      t.append('Object when mask > ');
+      const t = el('label', 'slot-option');
+      t.append(el('span', '', 'Object when >'));
       const num = el('input');
       num.type = 'number';
       num.min = '0';
@@ -223,9 +228,22 @@ function renderSlot(slot: Slot) {
         threshold = Math.min(254, Math.max(0, +num.value || 0)) / 255;
         update();
       });
-      t.append(num, el('span', 'hint', '/ 255'));
-      root.append(t);
+      t.append(num);
+      opts.append(t);
+      if (slot.img && slot.channel.value === 'auto') {
+        const used = resolveMaskChannel(slot.img, 'auto') === 'a' ? 'alpha channel' : 'luminance (no alpha)';
+        opts.append(el('p', 'hint', `Auto → ${used}`));
+      }
+      const make = el('button', 'slot-link', 'Create from an ID map →');
+      make.type = 'button';
+      make.addEventListener('click', () => {
+        const prep = document.getElementById('prep') as HTMLDetailsElement;
+        prep.open = true;
+        prep.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      opts.append(make);
     }
+    root.append(opts);
   }
 }
 
@@ -303,6 +321,7 @@ function update() {
   if (!refl.img || !mask.img) {
     packed = null;
     outputEl.hidden = true;
+    statsEl.textContent = `Add ${[!refl.img && 'a reflection', !mask.img && 'an alpha mask'].filter(Boolean).join(' and ')} to see the result.`;
     return;
   }
   try {
@@ -316,6 +335,7 @@ function update() {
   } catch (err) {
     packed = null;
     outputEl.hidden = true;
+    statsEl.textContent = 'The inputs could not be packed.';
     errorEl.hidden = false;
     errorEl.textContent = err instanceof Error ? err.message : String(err);
     return;
@@ -334,7 +354,9 @@ function update() {
 function renderViews() {
   viewsEl.replaceChildren();
   for (const v of Object.keys(VIEW_LABELS) as View[]) {
+    if (v === 'object') viewsEl.append(el('span', 'views-label', 'Unpacked'));
     const b = el('button', v === view ? 'view active' : 'view', VIEW_LABELS[v]);
+    b.dataset.view = v;
     b.type = 'button';
     b.setAttribute('role', 'tab');
     b.setAttribute('aria-selected', String(v === view));

@@ -112,9 +112,9 @@ export const VIEW_LABELS: Record<View, string> = {
   g: 'G',
   b: 'B',
   a: 'A',
-  object: 'Unpacked: object',
-  gi: 'Unpacked: GI',
-  caustics: 'Unpacked: caustics',
+  object: 'Object',
+  gi: 'GI',
+  caustics: 'Caustics',
 };
 
 /** 8-bit RGBA pixels (alpha 255 except for the object view) for showing one view. */

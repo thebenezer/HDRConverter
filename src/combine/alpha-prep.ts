@@ -5,7 +5,6 @@ import {
   flatten,
   isCorner,
   makeCorner,
-  moveAnchor,
   moveHandle,
   parseSvg,
   smoothAnchor,
@@ -38,14 +37,38 @@ interface Path {
   visible: boolean;
 }
 
-type Tool = 'pick' | 'path' | 'trace' | 'pan';
+/** Where an anchor lives. Indices are only valid until the next edit. */
+interface Ref {
+  path: Path;
+  sub: number;
+  idx: number;
+  anchor: Anchor;
+}
+
+type Tool = 'select' | 'pen' | 'pick' | 'trace' | 'pan';
 type BaseView = 'id' | 'alpha';
 type Drag =
-  | { kind: 'anchor' | 'in' | 'out'; path: Path; sub: number; idx: number; moved: boolean }
+  | { kind: 'move'; start: Pt; orig: Map<Anchor, Anchor>; moved: boolean; keep: boolean }
+  | { kind: 'handle'; anchor: Anchor; which: 'in' | 'out'; moved: boolean }
+  | { kind: 'marquee'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Anchor> }
   | { kind: 'pen'; anchor: Anchor; sx: number; sy: number };
+type Hover =
+  | { kind: 'anchor'; ref: Ref }
+  | { kind: 'handle'; anchor: Anchor; which: 'in' | 'out' }
+  | { kind: 'segment'; path: Path; sub: number; seg: number; t: number; at: Pt }
+  | { kind: 'close' }
+  | null;
 
 const MAX_COLORS = 128;
-const MAX_UNDO = 60;
+const MAX_UNDO = 80;
+const MAX_HANDLE_ANCHORS = 120;
+const TOOL_INFO: Record<Tool, [string, string]> = {
+  select: ['Select', ''],
+  pen: ['Pen', ''],
+  pick: ['Pick color', 'Click a region, then set its grey value in the ID colors list.'],
+  trace: ['Trace', ''],
+  pan: ['Pan', 'Drag to move the view.'],
+};
 
 export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -53,8 +76,12 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const wrap = $<HTMLDivElement>('prep-wrap');
   const canvas = $<HTMLCanvasElement>('prep-canvas');
   const ctx = canvas.getContext('2d')!;
+  const hitCtx = document.createElement('canvas').getContext('2d')!;
   const emptyEl = $('prep-empty');
   const helpEl = $('prep-help');
+  const coordsEl = $('prep-coords');
+  const contextEl = $('prep-context');
+  const toolNameEl = $('prep-tool-name');
   const zoomEl = $('prep-zoom');
   const paletteEl = $('prep-palette');
   const paletteNote = $('prep-palette-note');
@@ -73,6 +100,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   const traceSimplifyOut = $('prep-trace-simplify-out');
   const traceSmooth = $<HTMLInputElement>('prep-trace-smooth');
   const traceMinArea = $<HTMLInputElement>('prep-trace-min');
+  const undoBtn = $<HTMLButtonElement>('prep-undo');
+  const redoBtn = $<HTMLButtonElement>('prep-redo');
 
   // --- State ---------------------------------------------------------------------------
 
@@ -87,12 +116,14 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
 
   let paths: Path[] = [];
   let nextPathId = 1;
-  let selectedPath = -1; // path id
-  let selAnchor: { sub: number; idx: number } | null = null;
+  let activePath = -1; // path id highlighted in the list
+  const sel = new Set<Anchor>();
   let drawing: Subpath | null = null;
   let drag: Drag | null = null;
+  let hover: Hover = null;
   const undoStack: string[] = [];
   const redoStack: string[] = [];
+  let lastNudge = 0;
 
   let tool: Tool = 'pick';
   let baseView: BaseView = 'id';
@@ -108,6 +139,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   let refCanvas: HTMLCanvasElement | null = null;
 
   const pathById = (id: number) => paths.find((p) => p.id === id);
+  const editing = () => tool === 'select' || tool === 'pen';
 
   // --- Loading ---------------------------------------------------------------------------
 
@@ -137,8 +169,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (sizeChanged) {
       paths = [];
       drawing = null;
-      selectedPath = -1;
-      selAnchor = null;
+      activePath = -1;
+      sel.clear();
       undoStack.length = redoStack.length = 0;
     }
     idImg = img;
@@ -172,7 +204,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       refCanvas.width = bitmap.width;
       refCanvas.height = bitmap.height;
       refCanvas.getContext('2d')!.drawImage(bitmap, 0, 0);
-      const note = width && (bitmap.width !== width || bitmap.height !== height) ? ' (stretched to ID map size)' : '';
+      const note = width && (bitmap.width !== width || bitmap.height !== height) ? ' (stretched to fit)' : '';
       refName.textContent = `${file.name} · ${bitmap.width}×${bitmap.height}${note}`;
       bitmap.close();
       refToggle.checked = true;
@@ -233,8 +265,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     }
     const merged = sorted.length - majors.length;
     paletteNote.textContent =
-      `${palette.length} ID color${palette.length === 1 ? '' : 's'}` +
-      (merged ? ` · ${merged.toLocaleString()} edge/blend colors merged into the nearest one` : '');
+      `${palette.length} color${palette.length === 1 ? '' : 's'}` +
+      (merged ? ` · ${merged.toLocaleString()} edge/blend shades merged in` : '');
   }
 
   /**
@@ -398,24 +430,24 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     undoStack.push(snapshot());
     if (undoStack.length > MAX_UNDO) undoStack.shift();
     redoStack.length = 0;
+    updateUndoButtons();
   }
 
   function restore(state: string) {
     const s = JSON.parse(state) as { paths: Path[]; nextPathId: number };
     paths = s.paths;
     nextPathId = s.nextPathId;
-    if (!pathById(selectedPath)) selectedPath = -1;
-    selAnchor = null;
-    renderPaths();
-    recompute();
+    if (!pathById(activePath)) activePath = -1;
+    sel.clear();
+    hover = null;
+    afterEdit();
   }
 
   function undo() {
     if (drawing) {
       drawing.pop();
       if (!drawing.length) drawing = null;
-      updateHelp();
-      draw();
+      updateUi();
       return;
     }
     const s = undoStack.pop();
@@ -429,6 +461,197 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (!s) return;
     undoStack.push(snapshot());
     restore(s);
+  }
+
+  function updateUndoButtons() {
+    undoBtn.disabled = !undoStack.length && !drawing;
+    redoBtn.disabled = !redoStack.length;
+  }
+
+  /** After any change to the paths: list, alpha and view. */
+  function afterEdit() {
+    renderPaths();
+    recompute();
+    updateUi();
+  }
+
+  // --- Geometry helpers ---------------------------------------------------------------------
+
+  const toScreen = (x: number, y: number): Pt => [x * scale + offX, y * scale + offY];
+  const toImage = (sx: number, sy: number): Pt => [(sx - offX) / scale, (sy - offY) / scale];
+
+  function* allRefs(): Generator<Ref> {
+    for (const path of paths)
+      for (let sub = 0; sub < path.subpaths.length; sub++) {
+        const sp = path.subpaths[sub];
+        for (let idx = 0; idx < sp.length; idx++) yield { path, sub, idx, anchor: sp[idx] };
+      }
+  }
+
+  const selectedRefs = () => [...allRefs()].filter((r) => sel.has(r.anchor));
+
+  const wholeSelected = (p: Path) => p.subpaths.every((sp) => sp.every((a) => sel.has(a)));
+
+  /** Paths with at least one selected point. */
+  function touchedPaths() {
+    const out = new Set<Path>();
+    for (const r of allRefs()) if (sel.has(r.anchor)) out.add(r.path);
+    return out;
+  }
+
+  function selectWholePath(p: Path, additive = false) {
+    if (!additive) sel.clear();
+    for (const sp of p.subpaths) for (const a of sp) sel.add(a);
+    activePath = p.id;
+  }
+
+  /** Anchors whose handles are shown: partly selected paths only, plus the neighbours of selected points. */
+  function handleAnchors(): Set<Anchor> {
+    const out = new Set<Anchor>();
+    if (!sel.size) return out;
+    const partial = new Map<Path, boolean>();
+    for (const r of selectedRefs()) {
+      let isPartial = partial.get(r.path);
+      if (isPartial === undefined) partial.set(r.path, (isPartial = !wholeSelected(r.path)));
+      if (!isPartial) continue;
+      const sp = r.path.subpaths[r.sub];
+      out.add(r.anchor);
+      out.add(sp[(r.idx + 1) % sp.length]);
+      out.add(sp[(r.idx - 1 + sp.length) % sp.length]);
+      if (out.size > MAX_HANDLE_ANCHORS) break;
+    }
+    return out;
+  }
+
+  function moveBy(a: Anchor, o: Anchor, dx: number, dy: number) {
+    a.x = o.x + dx;
+    a.y = o.y + dy;
+    a.inX = o.inX + dx;
+    a.inY = o.inY + dy;
+    a.outX = o.outX + dx;
+    a.outY = o.outY + dy;
+  }
+
+  function path2d(p: Path) {
+    const p2 = new Path2D();
+    for (const sp of p.subpaths) {
+      if (!sp.length) continue;
+      p2.moveTo(sp[0].x, sp[0].y);
+      for (let i = 0; i < sp.length; i++) {
+        const a = sp[i];
+        const b = sp[(i + 1) % sp.length];
+        p2.bezierCurveTo(a.outX, a.outY, b.inX, b.inY, b.x, b.y);
+      }
+      p2.closePath();
+    }
+    return p2;
+  }
+
+  // --- Hit testing ------------------------------------------------------------------------------
+
+  function hitHandle(sx: number, sy: number): Hover {
+    for (const a of handleAnchors()) {
+      if (isCorner(a)) continue;
+      for (const which of ['out', 'in'] as const) {
+        const [hx, hy] = toScreen(which === 'in' ? a.inX : a.outX, which === 'in' ? a.inY : a.outY);
+        if (Math.hypot(hx - sx, hy - sy) < 7) return { kind: 'handle', anchor: a, which };
+      }
+    }
+    return null;
+  }
+
+  function hitAnchor(sx: number, sy: number): Ref | null {
+    let best: Ref | null = null;
+    let bestD = 7;
+    // Topmost path first; selected points win ties.
+    for (let pi = paths.length - 1; pi >= 0; pi--) {
+      const path = paths[pi];
+      path.subpaths.forEach((sp, sub) =>
+        sp.forEach((anchor, idx) => {
+          const [ax, ay] = toScreen(anchor.x, anchor.y);
+          const d = Math.hypot(ax - sx, ay - sy) - (sel.has(anchor) ? 1 : 0);
+          if (d < bestD) {
+            bestD = d;
+            best = { path, sub, idx, anchor };
+          }
+        }),
+      );
+    }
+    return best;
+  }
+
+  /** Nearest point on any path outline within a few screen px. */
+  function hitSegment(sx: number, sy: number): Hover {
+    const tol = 6;
+    const [ix, iy] = toImage(sx, sy);
+    const tolI = tol / scale;
+    let best: Hover = null;
+    let bestD = tol;
+    for (let pi = paths.length - 1; pi >= 0; pi--) {
+      const path = paths[pi];
+      path.subpaths.forEach((sp, sub) => {
+        for (let seg = 0; seg < sp.length; seg++) {
+          const a = sp[seg];
+          const b = sp[(seg + 1) % sp.length];
+          const xs = [a.x, a.outX, b.inX, b.x];
+          const ys = [a.y, a.outY, b.inY, b.y];
+          if (ix < Math.min(...xs) - tolI || ix > Math.max(...xs) + tolI) continue;
+          if (iy < Math.min(...ys) - tolI || iy > Math.max(...ys) + tolI) continue;
+          const dAt = (t: number) => {
+            const [x, y] = toScreen(...cubicAt(a, b, t));
+            return Math.hypot(x - sx, y - sy);
+          };
+          let bt = 0,
+            bd = Infinity;
+          for (let k = 0; k <= 24; k++) {
+            const d = dAt(k / 24);
+            if (d < bd) {
+              bd = d;
+              bt = k / 24;
+            }
+          }
+          for (let k = -8; k <= 8; k++) {
+            const t = Math.min(1, Math.max(0, bt + k / (24 * 8)));
+            const d = dAt(t);
+            if (d < bd) {
+              bd = d;
+              bt = t;
+            }
+          }
+          if (bd < bestD) {
+            bestD = bd;
+            best = { kind: 'segment', path, sub, seg, t: bt, at: cubicAt(a, b, bt) };
+          }
+        }
+      });
+      if (best) break;
+    }
+    return best;
+  }
+
+  function hitFill(sx: number, sy: number): Path | null {
+    const [ix, iy] = toImage(sx, sy);
+    for (let pi = paths.length - 1; pi >= 0; pi--) {
+      if (hitCtx.isPointInPath(path2d(paths[pi]), ix, iy, 'evenodd')) return paths[pi];
+    }
+    return null;
+  }
+
+  function nearFirst(sx: number, sy: number) {
+    if (!drawing || drawing.length < 2) return false;
+    const [ax, ay] = toScreen(drawing[0].x, drawing[0].y);
+    return Math.hypot(ax - sx, ay - sy) < 9;
+  }
+
+  /** What the pointer is over, for hover feedback and clicks. */
+  function probe(sx: number, sy: number): Hover {
+    if (!pathsToggle.checked || !editing()) return null;
+    if (drawing) return nearFirst(sx, sy) ? { kind: 'close' } : null;
+    const h = hitHandle(sx, sy);
+    if (h) return h;
+    const a = hitAnchor(sx, sy);
+    if (a) return { kind: 'anchor', ref: a };
+    return hitSegment(sx, sy);
   }
 
   // --- Drawing the view -------------------------------------------------------------------
@@ -449,22 +672,33 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (!width) return;
     const w = wrap.clientWidth;
     const h = wrap.clientHeight;
-    scale = Math.min(w / width, h / height) * 0.95;
+    scale = Math.min(w / width, h / height) * 0.92;
     offX = (w - width * scale) / 2;
     offY = (h - height * scale) / 2;
     draw();
   }
 
-  const toScreen = (x: number, y: number): Pt => [x * scale + offX, y * scale + offY];
-  const toImage = (sx: number, sy: number): Pt => [(sx - offX) / scale, (sy - offY) / scale];
-
+  let frame = 0;
   function draw() {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      paint();
+    });
+  }
+
+  function paint() {
     const dpr = window.devicePixelRatio || 1;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     zoomEl.textContent = width ? `${Math.round(scale * 100)}%` : '';
     if (!width) return;
     ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offX, dpr * offY);
+    ctx.shadowColor = 'rgba(0,0,0,0.45)';
+    ctx.shadowBlur = 24;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, width, height);
+    ctx.shadowColor = 'transparent';
     ctx.imageSmoothingEnabled = scale < 1;
     ctx.drawImage(baseView === 'id' ? idCanvas : alphaCanvas, 0, 0);
     if (refCanvas && refToggle.checked) {
@@ -479,20 +713,46 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     // Paths are drawn in screen space so lines keep their width at any zoom.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (pathsToggle.checked) {
+      const touched = touchedPaths();
       for (const p of paths) {
-        const sel = p.id === selectedPath;
+        const on = touched.has(p) || p.id === activePath;
         traceSubpaths(p.subpaths);
-        ctx.fillStyle = `rgba(${p.value},${p.value},${p.value},0.35)`;
+        ctx.fillStyle = `rgba(${p.value},${p.value},${p.value},0.3)`;
         if (p.visible) ctx.fill('evenodd');
-        ctx.lineWidth = sel ? 2.5 : 1.5;
-        ctx.strokeStyle = sel ? '#ffd43b' : p.visible ? '#4dabf7' : '#868e96';
+        ctx.lineWidth = on ? 2 : 1.5;
+        ctx.strokeStyle = on ? '#ffcf33' : p.visible ? '#4dabf7' : '#868e96';
         ctx.setLineDash(p.visible ? [] : [5, 4]);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (sel) drawAnchors(p);
       }
+      if (hover?.kind === 'segment' && !drag) {
+        const sp = hover.path.subpaths[hover.sub];
+        const a = sp[hover.seg];
+        const b = sp[(hover.seg + 1) % sp.length];
+        ctx.beginPath();
+        ctx.moveTo(...toScreen(a.x, a.y));
+        ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(b.inX, b.inY), ...toScreen(b.x, b.y));
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(255, 207, 51, 0.9)';
+        ctx.stroke();
+      }
+      if (editing()) drawAnchors();
+      if (tool === 'pen' && !drawing && !drag && hover?.kind === 'segment') drawAddGhost(hover.at);
     }
     if (drawing) drawPen();
+    if (drag?.kind === 'marquee') {
+      const x = Math.min(drag.x0, drag.x1);
+      const y = Math.min(drag.y0, drag.y1);
+      const w = Math.abs(drag.x1 - drag.x0);
+      const h = Math.abs(drag.y1 - drag.y0);
+      ctx.fillStyle = 'rgba(77, 171, 247, 0.12)';
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = 'rgba(77, 171, 247, 0.95)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+      ctx.setLineDash([]);
+    }
   }
 
   function traceSubpaths(subpaths: Subpath[]) {
@@ -509,29 +769,28 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     }
   }
 
-  /** Anchors of the selected path; handles for the selected anchor and its neighbours. */
-  function drawAnchors(p: Path) {
-    p.subpaths.forEach((sp, si) => {
-      sp.forEach((a, i) => {
-        const isSel = selAnchor?.sub === si && selAnchor.idx === i;
-        const near =
-          selAnchor?.sub === si && (Math.abs(selAnchor.idx - i) <= 1 || Math.abs(selAnchor.idx - i) === sp.length - 1);
-        if (near && !isCorner(a)) drawHandles(a);
-        const [sx, sy] = toScreen(a.x, a.y);
-        ctx.fillStyle = isSel ? '#ffd43b' : '#1c1c21';
-        ctx.strokeStyle = '#ffd43b';
-        ctx.lineWidth = 1.5;
-        if (isCorner(a)) {
-          ctx.fillRect(sx - 3.5, sy - 3.5, 7, 7);
-          ctx.strokeRect(sx - 3.5, sy - 3.5, 7, 7);
-        } else {
+  function drawAnchors() {
+    const withHandles = handleAnchors();
+    for (const a of withHandles) if (!isCorner(a)) drawHandles(a);
+    const touched = touchedPaths();
+    const hovered = hover?.kind === 'anchor' ? hover.ref.anchor : null;
+    for (const p of paths) {
+      const strong = touched.has(p) || p.id === activePath;
+      for (const sp of p.subpaths)
+        for (const a of sp) {
+          const [sx, sy] = toScreen(a.x, a.y);
+          const on = sel.has(a);
+          const r = on || a === hovered ? 4 : strong ? 3.5 : 2.5;
           ctx.beginPath();
-          ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+          if (isCorner(a)) ctx.rect(sx - r, sy - r, r * 2, r * 2);
+          else ctx.arc(sx, sy, r + 0.5, 0, Math.PI * 2);
+          ctx.fillStyle = on ? '#ffcf33' : '#16161a';
           ctx.fill();
+          ctx.lineWidth = a === hovered ? 2 : 1.25;
+          ctx.strokeStyle = on ? '#fff' : strong ? '#ffcf33' : '#4dabf7';
           ctx.stroke();
         }
-      });
-    });
+    }
   }
 
   function drawHandles(a: Anchor) {
@@ -541,14 +800,34 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       ctx.beginPath();
       ctx.moveTo(ax, ay);
       ctx.lineTo(hx, hy);
-      ctx.strokeStyle = 'rgba(255, 212, 59, 0.8)';
+      ctx.strokeStyle = 'rgba(255, 207, 51, 0.75)';
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffd43b';
+      ctx.fillStyle = '#16161a';
       ctx.fill();
+      ctx.strokeStyle = '#ffcf33';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
     }
+  }
+
+  /** "+" marker where the pen would add a point to an existing line. */
+  function drawAddGhost(at: Pt) {
+    const [sx, sy] = toScreen(...at);
+    ctx.beginPath();
+    ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffcf33';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(sx - 3, sy);
+    ctx.lineTo(sx + 3, sy);
+    ctx.moveTo(sx, sy - 3);
+    ctx.lineTo(sx, sy + 3);
+    ctx.strokeStyle = '#16161a';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
   }
 
   function drawPen() {
@@ -560,9 +839,10 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       const b = sp[i];
       ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(b.inX, b.inY), ...toScreen(b.x, b.y));
     }
+    const closing = hover?.kind === 'close';
     if (cursor && !(drag && drag.kind === 'pen')) {
       const a = sp[sp.length - 1];
-      const target = sp.length >= 2 && nearFirst(cursor) ? sp[0] : null;
+      const target = closing ? sp[0] : null;
       const [tx, ty] = target ? [target.x, target.y] : cursor;
       const [ix, iy] = target ? [target.inX, target.inY] : cursor;
       ctx.bezierCurveTo(...toScreen(a.outX, a.outY), ...toScreen(ix, iy), ...toScreen(tx, ty));
@@ -576,80 +856,14 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       ctx.fillStyle = '#ff6b6b';
       ctx.fillRect(sx - 3, sy - 3, 6, 6);
     }
-    if (sp.length >= 2 && cursor && nearFirst(cursor)) {
+    if (closing) {
       const [sx, sy] = toScreen(sp[0].x, sp[0].y);
       ctx.beginPath();
       ctx.arc(sx, sy, 8, 0, Math.PI * 2);
       ctx.strokeStyle = '#ff6b6b';
+      ctx.lineWidth = 2;
       ctx.stroke();
     }
-  }
-
-  function nearFirst(p: Pt) {
-    if (!drawing?.length) return false;
-    const [ax, ay] = toScreen(drawing[0].x, drawing[0].y);
-    const [bx, by] = toScreen(...p);
-    return Math.hypot(ax - bx, ay - by) < 9;
-  }
-
-  // --- Hit testing ------------------------------------------------------------------------------
-
-  type Hit = { kind: 'anchor' | 'in' | 'out'; path: Path; sub: number; idx: number };
-
-  /** Handles and anchors of the selected path. */
-  function hitPoint(sx: number, sy: number): Hit | null {
-    const p = pathById(selectedPath);
-    if (!p || !pathsToggle.checked) return null;
-    const r = 7;
-    if (selAnchor) {
-      const sp = p.subpaths[selAnchor.sub];
-      if (sp) {
-        for (const d of [0, -1, 1]) {
-          const idx = (selAnchor.idx + d + sp.length) % sp.length;
-          const a = sp[idx];
-          if (isCorner(a)) continue;
-          for (const kind of ['out', 'in'] as const) {
-            const [hx, hy] = toScreen(kind === 'in' ? a.inX : a.outX, kind === 'in' ? a.inY : a.outY);
-            if (Math.hypot(hx - sx, hy - sy) < r) return { kind, path: p, sub: selAnchor.sub, idx };
-          }
-        }
-      }
-    }
-    for (let si = 0; si < p.subpaths.length; si++) {
-      const sp = p.subpaths[si];
-      for (let i = 0; i < sp.length; i++) {
-        const [ax, ay] = toScreen(sp[i].x, sp[i].y);
-        if (Math.hypot(ax - sx, ay - sy) < r) return { kind: 'anchor', path: p, sub: si, idx: i };
-      }
-    }
-    return null;
-  }
-
-  /** Nearest segment within a few screen px: selected path first, then the others (topmost first). */
-  function hitSegment(sx: number, sy: number): { path: Path; sub: number; seg: number; t: number } | null {
-    if (!pathsToggle.checked) return null;
-    const order = [...paths].reverse().sort((a, b) => (a.id === selectedPath ? -1 : b.id === selectedPath ? 1 : 0));
-    for (const path of order) {
-      let best: { path: Path; sub: number; seg: number; t: number } | null = null;
-      let bestD = 6;
-      path.subpaths.forEach((sp, si) => {
-        for (let i = 0; i < sp.length; i++) {
-          const a = sp[i];
-          const b = sp[(i + 1) % sp.length];
-          for (let k = 0; k <= 32; k++) {
-            const t = k / 32;
-            const [x, y] = toScreen(...cubicAt(a, b, t));
-            const d = Math.hypot(x - sx, y - sy);
-            if (d < bestD) {
-              bestD = d;
-              best = { path, sub: si, seg: i, t };
-            }
-          }
-        }
-      });
-      if (best) return best;
-    }
-    return null;
   }
 
   // --- Interaction ---------------------------------------------------------------------------
@@ -662,6 +876,12 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   };
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  function startMove(start: Pt, keep = false) {
+    const orig = new Map<Anchor, Anchor>();
+    for (const a of sel) orig.set(a, { ...a });
+    drag = { kind: 'move', start, orig, moved: false, keep };
+  }
 
   canvas.addEventListener('pointerdown', (e) => {
     if (!width) return;
@@ -684,42 +904,79 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       return;
     }
 
-    // --- Path tool ---
-    if (drawing) {
-      if (drawing.length >= 2 && nearFirst(p)) {
+    // --- Pen: drawing a new path ---
+    if (tool === 'pen' && drawing) {
+      if (nearFirst(sx, sy)) {
         closePath();
         return;
       }
       const a = corner(...p);
       drawing.push(a);
       drag = { kind: 'pen', anchor: a, sx, sy };
-      updateHelp();
-      draw();
+      updateUi();
       return;
     }
 
-    const hit = hitPoint(sx, sy);
-    if (hit) {
+    const hit = probe(sx, sy);
+    if (hit?.kind === 'handle') {
       checkpoint();
-      selAnchor = { sub: hit.sub, idx: hit.idx };
-      drag = { ...hit, moved: false };
-      draw();
+      drag = { kind: 'handle', anchor: hit.anchor, which: hit.which, moved: false };
       return;
     }
-    const seg = hitSegment(sx, sy);
-    if (seg) {
-      selectPath(seg.path.id);
+    if (hit?.kind === 'anchor') {
+      const a = hit.ref.anchor;
+      if (e.shiftKey && tool === 'select') {
+        if (sel.has(a)) sel.delete(a);
+        else sel.add(a);
+      } else if (!sel.has(a)) {
+        sel.clear();
+        sel.add(a);
+      }
+      activePath = hit.ref.path.id;
+      if (sel.has(a)) {
+        checkpoint();
+        startMove(p);
+      }
+      renderPaths();
+      updateUi();
       return;
     }
-    // Start a new path.
-    selectedPath = -1;
-    selAnchor = null;
-    const a = corner(...p);
-    drawing = [a];
-    drag = { kind: 'pen', anchor: a, sx, sy };
-    renderPaths();
-    updateHelp();
-    draw();
+    if (hit?.kind === 'segment') {
+      if (tool === 'pen') {
+        // The pen adds a point where it clicks on an existing line; drag right away to move it.
+        checkpoint();
+        const sp = hit.path.subpaths[hit.sub];
+        const idx = splitSegment(sp, hit.seg, Math.min(0.995, Math.max(0.005, hit.t)));
+        sel.clear();
+        sel.add(sp[idx]);
+        activePath = hit.path.id;
+        hover = null;
+        startMove(p, true);
+        afterEdit();
+        return;
+      }
+      if (!(e.shiftKey && wholeSelected(hit.path))) selectWholePath(hit.path, e.shiftKey);
+      checkpoint();
+      startMove(p);
+      renderPaths();
+      updateUi();
+      return;
+    }
+
+    if (tool === 'pen') {
+      // Start a new path.
+      sel.clear();
+      activePath = -1;
+      const a = corner(...p);
+      drawing = [a];
+      drag = { kind: 'pen', anchor: a, sx, sy };
+      renderPaths();
+      updateUi();
+      return;
+    }
+
+    // Select tool on empty space (or inside a fill): box selection.
+    drag = { kind: 'marquee', x0: sx, y0: sy, x1: sx, y1: sy, additive: e.shiftKey, base: new Set(e.shiftKey ? sel : []) };
   });
 
   canvas.addEventListener('pointermove', (e) => {
@@ -731,6 +988,8 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       return;
     }
     cursor = clampPoint(toImage(sx, sy));
+    coordsEl.textContent = width ? `${Math.floor(cursor[0])}, ${Math.floor(cursor[1])}` : '';
+
     if (drag?.kind === 'pen') {
       // Dragging while placing a point pulls out symmetric curve handles.
       if (Math.hypot(sx - drag.sx, sy - drag.sy) > 3) {
@@ -743,36 +1002,113 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       draw();
       return;
     }
-    if (drag) {
-      const a = drag.path.subpaths[drag.sub][drag.idx];
+    if (drag?.kind === 'handle') {
       drag.moved = true;
-      if (drag.kind === 'anchor') moveAnchor(a, ...cursor);
-      else moveHandle(a, drag.kind, cursor[0], cursor[1], e.altKey);
+      moveHandle(drag.anchor, drag.which, cursor[0], cursor[1], e.altKey);
       draw();
       return;
     }
-    if (drawing) draw();
+    if (drag?.kind === 'move') {
+      let dx = cursor[0] - drag.start[0];
+      let dy = cursor[1] - drag.start[1];
+      if (!drag.moved && Math.hypot(dx, dy) * scale < 2) return;
+      if (e.shiftKey) {
+        // Constrain to horizontal / vertical.
+        if (Math.abs(dx) > Math.abs(dy)) dy = 0;
+        else dx = 0;
+      }
+      drag.moved = true;
+      for (const [a, o] of drag.orig) moveBy(a, o, dx, dy);
+      draw();
+      return;
+    }
+    if (drag?.kind === 'marquee') {
+      drag.x1 = sx;
+      drag.y1 = sy;
+      const x0 = Math.min(drag.x0, sx),
+        x1 = Math.max(drag.x0, sx);
+      const y0 = Math.min(drag.y0, sy),
+        y1 = Math.max(drag.y0, sy);
+      sel.clear();
+      for (const a of drag.base) sel.add(a);
+      if (pathsToggle.checked)
+        for (const r of allRefs()) {
+          const [ax, ay] = toScreen(r.anchor.x, r.anchor.y);
+          if (ax >= x0 && ax <= x1 && ay >= y0 && ay <= y1) sel.add(r.anchor);
+        }
+      updateUi();
+      return;
+    }
+    const h = probe(sx, sy);
+    const changed = JSON.stringify(hoverKey(h)) !== JSON.stringify(hoverKey(hover));
+    hover = h;
+    canvas.dataset.hover =
+      h?.kind === 'close'
+        ? 'close'
+        : h?.kind === 'segment' && tool === 'pen'
+          ? 'add'
+          : h && tool === 'select'
+            ? 'move'
+            : h?.kind === 'anchor' || h?.kind === 'handle'
+              ? 'move'
+              : '';
+    if (changed || drawing || (tool === 'pen' && h?.kind === 'segment')) draw();
   });
 
-  canvas.addEventListener('pointerup', () => {
+  const hoverKey = (h: Hover) =>
+    !h
+      ? null
+      : h.kind === 'segment'
+        ? [h.path.id, h.sub, h.seg]
+        : h.kind === 'anchor'
+          ? [h.ref.path.id, h.ref.sub, h.ref.idx]
+          : h.kind === 'handle'
+            ? [h.anchor.x, h.anchor.y, h.which]
+            : h.kind;
+
+  canvas.addEventListener('pointerup', (e) => {
     if (panning) {
       panning = null;
       canvas.classList.remove('grabbing');
     }
-    if (drag && drag.kind !== 'pen') {
-      if (!drag.moved) undoStack.pop(); // a click, not an edit
-      else recompute();
-    }
+    const d = drag;
     drag = null;
+    if (!d) return;
+    if (d.kind === 'handle' || d.kind === 'move') {
+      const moved = d.kind === 'move' ? d.moved || d.keep : d.moved;
+      if (!moved) undoStack.pop(); // a click, not an edit
+      else afterEdit();
+      updateUndoButtons();
+    } else if (d.kind === 'marquee') {
+      const [sx, sy] = local(e);
+      if (Math.hypot(sx - d.x0, sy - d.y0) < 3) {
+        // A plain click: select the path under the cursor, or clear.
+        const p = pathsToggle.checked ? hitFill(sx, sy) : null;
+        if (p) selectWholePath(p, d.additive);
+        else if (!d.additive) {
+          sel.clear();
+          activePath = -1;
+        }
+      } else {
+        const t = touchedPaths();
+        if (t.size) activePath = [...t][t.size - 1].id;
+      }
+      renderPaths();
+      updateUi();
+    } else updateUi();
   });
 
   canvas.addEventListener('pointerleave', () => {
     cursor = null;
-    if (drawing) draw();
+    coordsEl.textContent = '';
+    if (hover) {
+      hover = null;
+      draw();
+    } else if (drawing) draw();
   });
 
   canvas.addEventListener('dblclick', (e) => {
-    if (tool !== 'path') return;
+    if (!editing()) return;
     if (drawing) {
       // The two clicks of a double-click each added a point; drop the duplicate.
       const last = drawing[drawing.length - 1];
@@ -781,28 +1117,34 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       if (drawing.length >= 2) closePath();
       return;
     }
+    if (tool !== 'select') return;
     const [sx, sy] = local(e);
-    const hit = hitPoint(sx, sy);
+    const hit = probe(sx, sy);
     if (hit?.kind === 'anchor') {
       // Toggle corner ↔ smooth.
       checkpoint();
-      const sp = hit.path.subpaths[hit.sub];
-      const a = sp[hit.idx];
-      if (isCorner(a)) smoothAnchor(sp, hit.idx);
+      const sp = hit.ref.path.subpaths[hit.ref.sub];
+      const a = hit.ref.anchor;
+      if (isCorner(a)) smoothAnchor(sp, hit.ref.idx);
       else makeCorner(a);
-      selAnchor = { sub: hit.sub, idx: hit.idx };
-      recompute();
-      return;
-    }
-    const seg = hitSegment(sx, sy);
-    if (seg && seg.path.id === selectedPath) {
-      checkpoint();
-      const idx = splitSegment(seg.path.subpaths[seg.sub], seg.seg, Math.min(0.98, Math.max(0.02, seg.t)));
-      selAnchor = { sub: seg.sub, idx };
-      renderPaths();
-      recompute();
+      sel.clear();
+      sel.add(a);
+      afterEdit();
+    } else if (hit?.kind === 'segment') {
+      insertAt(hit.path, hit.sub, hit.seg, hit.t);
     }
   });
+
+  function insertAt(path: Path, sub: number, seg: number, t: number) {
+    checkpoint();
+    const sp = path.subpaths[sub];
+    const idx = splitSegment(sp, seg, Math.min(0.995, Math.max(0.005, t)));
+    sel.clear();
+    sel.add(sp[idx]);
+    activePath = path.id;
+    hover = null;
+    afterEdit();
+  }
 
   canvas.addEventListener(
     'wheel',
@@ -815,6 +1157,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       scale = Math.min(64, Math.max(0.02, scale * factor));
       offX = sx - ix * scale;
       offY = sy - iy * scale;
+      hover = null;
       draw();
     },
     { passive: false },
@@ -822,55 +1165,56 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
 
   window.addEventListener('keydown', (e) => {
     if (!prep.open || !width) return;
-    const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement;
-    if (e.code === 'Space' && !typing) {
+    const t = e.target as HTMLElement | null;
+    const typing =
+      t instanceof HTMLSelectElement ||
+      t instanceof HTMLTextAreaElement ||
+      (t instanceof HTMLInputElement && !['radio', 'checkbox', 'range', 'button'].includes(t.type));
+    if (typing) return;
+    if (e.code === 'Space') {
       spaceDown = true;
       canvas.classList.add('grab');
       e.preventDefault();
+      return;
     }
-    if (typing) return;
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === 'z') {
+    const k = e.key.toLowerCase();
+    if (mod && k === 'z') {
       if (e.shiftKey) redo();
       else undo();
-      e.preventDefault();
-      return;
-    }
-    if (mod && e.key.toLowerCase() === 'y') {
-      redo();
-      e.preventDefault();
-      return;
-    }
-    if (drawing) {
-      if (e.key === 'Enter' && drawing.length >= 2) closePath();
-      else if (e.key === 'Escape') {
-        drawing = null;
-        updateHelp();
-        draw();
-      } else if (e.key === 'Backspace') {
-        drawing.pop();
-        if (!drawing.length) drawing = null;
-        updateHelp();
-        draw();
-      } else return;
-      e.preventDefault();
-      return;
-    }
-    if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (selAnchor && selectedPath > 0) removeAnchor();
-      else if (selectedPath > 0) removePath(selectedPath);
-      else return;
-      e.preventDefault();
+    } else if (mod && k === 'y') redo();
+    else if (mod && k === 'a') {
+      if (!editing()) setTool('select');
+      selectAll();
+    } else if (drawing && e.key === 'Enter') closePath();
+    else if (drawing && e.key === 'Escape') cancelDrawing();
+    else if (drawing && e.key === 'Backspace') undo();
+    else if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (!sel.size) return;
+      deleteSelected();
     } else if (e.key === 'Escape') {
-      selAnchor = null;
-      selectedPath = -1;
+      sel.clear();
+      activePath = -1;
       renderPaths();
-      draw();
-    } else if (e.key === 'i' || e.key === 'I') setTool('pick');
-    else if (e.key === 'p' || e.key === 'P') setTool('path');
-    else if (e.key === 't' || e.key === 'T') setTool('trace');
-    else if (e.key === 'h' || e.key === 'H') setTool('pan');
-    else if (e.key === 'f' || e.key === 'F') fit();
+      updateUi();
+    } else if (e.key.startsWith('Arrow') && sel.size) {
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      const now = performance.now();
+      if (now - lastNudge > 600) checkpoint();
+      lastNudge = now;
+      for (const a of sel) moveBy(a, { ...a }, dx, dy);
+      afterEdit();
+    } else if (mod || e.altKey) return;
+    else if (k === 'v') setTool('select');
+    else if (k === 'p') setTool('pen');
+    else if (k === 'i') setTool('pick');
+    else if (k === 't') setTool('trace');
+    else if (k === 'h') setTool('pan');
+    else if (k === 'f') fit();
+    else return;
+    e.preventDefault();
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'Space') {
@@ -883,62 +1227,99 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     return [Math.min(width, Math.max(0, x)), Math.min(height, Math.max(0, y))];
   }
 
+  // --- Edits ---------------------------------------------------------------------------------
+
   const newValue = () => Math.min(255, Math.max(0, Math.round(+newValueInput.value || 0)));
 
   function addPath(name: string, subpaths: Subpath[], value = newValue()) {
     const path: Path = { id: nextPathId++, name, subpaths, value, visible: true };
     paths.push(path);
-    selectedPath = path.id;
-    selAnchor = null;
+    activePath = path.id;
     return path;
   }
 
   function closePath() {
     if (!drawing || drawing.length < 2) return;
     checkpoint();
-    addPath(`Path ${nextPathId}`, [drawing]);
+    const p = addPath(`Path ${nextPathId}`, [drawing]);
     drawing = null;
+    sel.clear();
+    activePath = p.id;
     pathsNote.textContent = '';
-    updateHelp();
-    renderPaths();
-    recompute();
+    afterEdit();
+  }
+
+  function cancelDrawing() {
+    drawing = null;
+    updateUi();
   }
 
   function removePath(id: number) {
     const i = paths.findIndex((p) => p.id === id);
     if (i < 0) return;
     checkpoint();
+    for (const sp of paths[i].subpaths) for (const a of sp) sel.delete(a);
     paths.splice(i, 1);
-    if (selectedPath === id) {
-      selectedPath = -1;
-      selAnchor = null;
-    }
-    renderPaths();
-    recompute();
+    if (activePath === id) activePath = -1;
+    afterEdit();
   }
 
-  function removeAnchor() {
-    const p = pathById(selectedPath);
-    if (!p || !selAnchor) return;
+  /** Removes the selected points; subpaths left with fewer than 2 points and empty paths go too. */
+  function deleteSelected() {
+    if (!sel.size) return;
     checkpoint();
-    const sp = p.subpaths[selAnchor.sub];
-    sp.splice(selAnchor.idx, 1);
-    if (sp.length < 2) p.subpaths.splice(selAnchor.sub, 1);
-    selAnchor = null;
-    if (!p.subpaths.length) {
-      undoStack.pop(); // removePath adds its own checkpoint
-      removePath(p.id);
-      return;
+    for (const p of paths) {
+      p.subpaths = p.subpaths.map((sp) => sp.filter((a) => !sel.has(a))).filter((sp) => sp.length >= 2);
     }
-    renderPaths();
-    recompute();
+    paths = paths.filter((p) => p.subpaths.length);
+    sel.clear();
+    if (!pathById(activePath)) activePath = -1;
+    afterEdit();
   }
 
-  function selectPath(id: number) {
-    selectedPath = id;
-    selAnchor = null;
+  function setSelectedType(type: 'corner' | 'smooth') {
+    const refs = selectedRefs();
+    if (!refs.length) return;
+    checkpoint();
+    for (const r of refs) {
+      if (type === 'corner') makeCorner(r.anchor);
+      else smoothAnchor(r.path.subpaths[r.sub], r.idx);
+    }
+    afterEdit();
+  }
+
+  /** Pairs of neighbouring selected points: a point is added halfway between each. */
+  function selectedPairs() {
+    const pairs: { sp: Subpath; a: Anchor; b: Anchor }[] = [];
+    for (const p of paths)
+      for (const sp of p.subpaths) {
+        if (sp.length < 2) continue;
+        for (let i = 0; i < sp.length; i++) {
+          const a = sp[i];
+          const b = sp[(i + 1) % sp.length];
+          if (sel.has(a) && sel.has(b) && !(sp.length === 2 && i === 1)) pairs.push({ sp, a, b });
+        }
+      }
+    return pairs;
+  }
+
+  function addPointsBetween() {
+    const pairs = selectedPairs();
+    if (!pairs.length) return;
+    checkpoint();
+    for (const { sp, a } of pairs) {
+      const idx = splitSegment(sp, sp.indexOf(a), 0.5);
+      sel.add(sp[idx]);
+    }
+    afterEdit();
+  }
+
+  function selectAll() {
+    const t = touchedPaths();
+    const scope = t.size ? [...t] : paths;
+    for (const p of scope) selectWholePath(p, true);
     renderPaths();
-    draw();
+    updateUi();
   }
 
   // --- Auto trace ------------------------------------------------------------------------------
@@ -1014,14 +1395,14 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       return;
     }
     checkpoint();
-    addPath(name, subpaths);
+    const p = addPath(name, subpaths);
+    selectWholePath(p);
     const anchors = subpaths.reduce((n, sp) => n + sp.length, 0);
     pathsNote.textContent = `Traced ${subpaths.length} outline${subpaths.length === 1 ? '' : 's'} with ${anchors} points.`;
-    renderPaths();
-    recompute();
+    afterEdit();
   }
 
-  // --- Toolbar ---------------------------------------------------------------------------------
+  // --- Toolbar, context bar, help -------------------------------------------------------------------
 
   document.querySelectorAll<HTMLInputElement>('input[name=prep-tool]').forEach((r) =>
     r.addEventListener('change', () => setTool(r.value as Tool)),
@@ -1040,31 +1421,101 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
   pathsToggle.addEventListener('change', draw);
   aaToggle.addEventListener('change', recompute);
   $('prep-fit').addEventListener('click', fit);
-  $('prep-undo').addEventListener('click', undo);
-  $('prep-redo').addEventListener('click', redo);
+  undoBtn.addEventListener('click', undo);
+  redoBtn.addEventListener('click', redo);
 
   function setTool(t: Tool) {
     tool = t;
-    if (t !== 'path' && drawing) drawing = null;
+    if (t !== 'pen' && drawing) drawing = null;
+    hover = null;
     document.querySelectorAll<HTMLInputElement>('input[name=prep-tool]').forEach((r) => (r.checked = r.value === t));
     canvas.dataset.tool = t;
-    updateHelp();
-    draw();
+    canvas.dataset.hover = '';
+    document.querySelectorAll<HTMLElement>('#prep-tool-options .opt').forEach((o) => {
+      o.hidden = !(o.dataset.for ?? '').split(' ').includes(t);
+    });
+    const [name, desc] = TOOL_INFO[t];
+    toolNameEl.replaceChildren(name);
+    if (desc) {
+      const s = document.createElement('span');
+      s.className = 'hint';
+      s.style.marginLeft = '10px';
+      s.style.fontWeight = '400';
+      s.textContent = desc;
+      toolNameEl.append(s);
+    }
+    updateUi();
   }
 
+  /** Shortcut hint in the status bar (static markup only). */
   function updateHelp() {
-    const nav = 'Scroll to zoom · Space+drag or right-drag to pan · F to fit · Ctrl+Z undo.';
-    const text =
-      tool === 'pick'
-        ? 'Click a region to select its ID color, then set its grey value in the list.'
-        : tool === 'trace'
-          ? 'Click a region to trace its outline into a new path (same color, connected area). Use “Trace” in the color list to outline every region of a color.'
-          : tool === 'path'
-            ? drawing
-              ? `Click for a corner, click and drag for a curve (${drawing.length} points). Close by clicking the first point, double-clicking or Enter. Backspace removes the last point, Esc cancels.`
-              : 'Click to start a path (drag for curves). Click a path to select it; drag points or handles (Alt: break the handles). Double-click a point: corner ↔ smooth. Double-click a line: add a point. Delete removes the selected point.'
-            : 'Drag to pan.';
-    helpEl.textContent = `${text} ${nav}`;
+    const k = (s: string) => `<kbd>${s}</kbd>`;
+    let text: string;
+    if (tool === 'select')
+      text = `Click a point or line · ${k('Shift')} add to selection · drag on empty space to box-select · drag to move (${k('Shift')} straight) · double-click a line to add a point, a point to switch corner/smooth · ${k('Del')} delete · arrows nudge`;
+    else if (tool === 'pen')
+      text = drawing
+        ? `Click for a corner, drag for a curve · click the first point or ${k('Enter')} to close · ${k('Backspace')} remove last · ${k('Esc')} cancel`
+        : `Click to start a path (drag for curves) · click on an existing line to add a point · drag points or handles (${k('Alt')} breaks handles)`;
+    else if (tool === 'trace') text = 'Click a region to outline it as an editable path · “Trace” in the color list outlines every region of that color';
+    else if (tool === 'pick') text = 'Click a region to select its color';
+    else text = 'Drag to pan';
+    helpEl.innerHTML = `${text} · scroll to zoom · ${k('Space')}+drag pan · ${k('F')} fit`;
+  }
+
+  function ctxButton(label: string, title: string, onClick: () => void, cls = '') {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = title;
+    if (cls) b.className = cls;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderContext() {
+    contextEl.replaceChildren();
+    const label = document.createElement('span');
+    label.className = 'ctx-label';
+    const sep = () => Object.assign(document.createElement('span'), { className: 'ctx-sep' });
+    if (drawing) {
+      label.innerHTML = `Drawing · <strong>${drawing.length}</strong> point${drawing.length === 1 ? '' : 's'}`;
+      contextEl.append(label);
+      if (drawing.length >= 2) contextEl.append(ctxButton('Close path', 'Close the path (Enter)', closePath, 'primary'));
+      contextEl.append(ctxButton('Cancel', 'Discard this path (Esc)', cancelDrawing));
+      contextEl.hidden = false;
+      return;
+    }
+    if (!sel.size || !editing()) {
+      contextEl.hidden = true;
+      return;
+    }
+    const touched = [...touchedPaths()];
+    const whole = touched.every(wholeSelected);
+    const strong = document.createElement('strong');
+    if (whole && touched.length === 1) {
+      strong.textContent = touched[0].name;
+      label.append(strong, ` · ${sel.size} pts`);
+    } else {
+      strong.textContent = String(sel.size);
+      label.append(strong, ` point${sel.size === 1 ? '' : 's'}`);
+      if (touched.length > 1) label.append(` in ${touched.length} paths`);
+    }
+    contextEl.append(label);
+    contextEl.append(ctxButton('Corner', 'Make the selected points corners', () => setSelectedType('corner')));
+    contextEl.append(ctxButton('Smooth', 'Make the selected points smooth', () => setSelectedType('smooth')));
+    const pairs = selectedPairs().length;
+    if (pairs) contextEl.append(ctxButton(`Add ${pairs} point${pairs === 1 ? '' : 's'}`, 'Add a point halfway between each pair of neighbouring selected points', addPointsBetween));
+    contextEl.append(sep(), ctxButton('Delete', 'Delete the selected points (Del)', deleteSelected, 'danger'));
+    contextEl.hidden = false;
+  }
+
+  function updateUi() {
+    updateHelp();
+    renderContext();
+    updateUndoButtons();
+    syncActiveRow();
+    draw();
   }
 
   // --- Side panels -----------------------------------------------------------------------------
@@ -1086,33 +1537,41 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     range.min = '0';
     range.max = '255';
     range.value = String(value);
+    range.setAttribute('aria-label', 'Grey value');
     const num = document.createElement('input');
     num.type = 'number';
     num.min = '0';
     num.max = '255';
     num.value = String(value);
-    const grey = document.createElement('span');
-    grey.className = 'grey';
-    grey.style.background = `rgb(${value},${value},${value})`;
+    num.setAttribute('aria-label', 'Grey value');
     const set = (v: number, fromRange: boolean) => {
       v = Math.min(255, Math.max(0, Math.round(v || 0)));
       if (fromRange) num.value = String(v);
       else range.value = String(v);
-      grey.style.background = `rgb(${v},${v},${v})`;
       onChange(v);
     };
     range.addEventListener('input', () => set(+range.value, true));
     num.addEventListener('change', () => set(+num.value, false));
     for (const el of [range, num]) el.addEventListener('click', (e) => e.stopPropagation());
-    box.append(grey, range, num);
+    box.append(range, num);
     return box;
   }
 
-  let recomputeTimer = 0;
+  let recomputeFrame = 0;
   const scheduleRecompute = () => {
-    cancelAnimationFrame(recomputeTimer);
-    recomputeTimer = requestAnimationFrame(recompute);
+    cancelAnimationFrame(recomputeFrame);
+    recomputeFrame = requestAnimationFrame(recompute);
   };
+
+  function icon(id: string) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', `#${id}`);
+    svg.append(use);
+    return svg;
+  }
 
   function renderPalette() {
     paletteEl.replaceChildren();
@@ -1132,9 +1591,10 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       pct.className = 'palette-pct';
       const share = (p.count / total) * 100;
       pct.textContent = share >= 0.1 ? `${share.toFixed(1)}%` : '<0.1%';
+      label.append(pct);
       const trace = document.createElement('button');
       trace.type = 'button';
-      trace.className = 'link-button trace-btn';
+      trace.className = 'chip-btn trace-btn';
       trace.textContent = 'Trace';
       trace.title = 'Outline every region of this color as a new path';
       trace.addEventListener('click', (e) => {
@@ -1145,12 +1605,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       row.append(
         sw,
         label,
-        pct,
+        trace,
         valueControl(p.value, (v) => {
           p.value = v;
           scheduleRecompute();
         }),
-        trace,
       );
       const select = () => {
         if (selected !== i) selectColor(i);
@@ -1158,7 +1617,7 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
       };
       row.addEventListener('click', select);
       row.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
+        if (e.target === row && (e.key === 'Enter' || e.key === ' ')) {
           e.preventDefault();
           select();
         }
@@ -1186,47 +1645,67 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
     if (!paths.length) {
       const li = document.createElement('li');
       li.className = 'hint';
-      li.textContent = 'No paths yet. Draw one, trace a region, or import an SVG.';
+      li.textContent = 'No paths yet. Draw one with the pen, trace a region, or import an SVG.';
       pathsEl.append(li);
       return;
     }
     paths.forEach((p) => {
       const li = document.createElement('li');
-      li.className = `path-row${p.id === selectedPath ? ' active' : ''}`;
-      const vis = document.createElement('input');
-      vis.type = 'checkbox';
-      vis.checked = p.visible;
-      vis.title = 'Apply this path';
-      vis.addEventListener('change', () => {
+      li.className = `path-row${p.visible ? '' : ' hidden-path'}`;
+      li.dataset.id = String(p.id);
+      const vis = document.createElement('button');
+      vis.type = 'button';
+      vis.className = 'icon-btn path-vis';
+      vis.title = p.visible ? 'Applied to the alpha (click to turn off)' : 'Not applied (click to turn on)';
+      vis.setAttribute('aria-pressed', String(p.visible));
+      vis.append(icon(p.visible ? 'i-eye' : 'i-eye-off'));
+      vis.addEventListener('click', (e) => {
+        e.stopPropagation();
         checkpoint();
-        p.visible = vis.checked;
-        recompute();
+        p.visible = !p.visible;
+        afterEdit();
       });
-      const name = document.createElement('button');
-      name.type = 'button';
-      name.className = 'link-button path-name';
+      const name = document.createElement('span');
+      name.className = 'path-name';
       const pts = p.subpaths.reduce((n, sp) => n + sp.length, 0);
-      name.textContent = `${p.name} · ${pts} pts${p.subpaths.length > 1 ? ` · ${p.subpaths.length} parts` : ''}`;
-      name.title = name.textContent;
-      name.addEventListener('click', () => {
-        selectPath(p.id);
-        if (tool !== 'path') setTool('path');
-      });
+      const meta = document.createElement('small');
+      meta.textContent = `${pts} pts${p.subpaths.length > 1 ? ` · ${p.subpaths.length} parts` : ''}`;
+      name.append(p.name, meta);
+      name.title = `${p.name} · ${meta.textContent}`;
       const del = document.createElement('button');
       del.type = 'button';
-      del.className = 'link-button danger';
-      del.textContent = 'Delete';
-      del.addEventListener('click', () => removePath(p.id));
+      del.className = 'icon-btn small path-del';
+      del.title = 'Delete path';
+      del.setAttribute('aria-label', `Delete ${p.name}`);
+      del.append(icon('i-trash'));
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removePath(p.id);
+      });
       li.append(
         vis,
         name,
+        del,
         valueControl(p.value, (v) => {
           p.value = v;
           scheduleRecompute();
         }),
-        del,
       );
+      li.addEventListener('click', () => {
+        selectWholePath(p);
+        if (!editing()) setTool('select');
+        else updateUi();
+      });
       pathsEl.append(li);
+    });
+    syncActiveRow();
+  }
+
+  function syncActiveRow() {
+    const touched = new Set([...touchedPaths()].map((p) => p.id));
+    pathsEl.querySelectorAll<HTMLElement>('.path-row').forEach((li) => {
+      const id = +li.dataset.id!;
+      li.classList.toggle('active', touched.has(id) || id === activePath);
     });
   }
 
@@ -1269,11 +1748,11 @@ export function initAlphaPrep(onUse: (img: Img, name: string) => void) {
         return;
       }
       checkpoint();
-      shapes.forEach((s, i) => addPath(`SVG ${i + 1}`, s.subpaths, s.value ?? newValue()));
+      sel.clear();
+      shapes.forEach((s, i) => selectWholePath(addPath(`SVG ${i + 1}`, s.subpaths, s.value ?? newValue()), true));
       pathsNote.textContent = `Imported ${shapes.length} shape${shapes.length === 1 ? '' : 's'} from ${file.name}.${warnings.length ? ' ' + warnings.join(' ') : ''}`;
-      if (tool !== 'path') setTool('path');
-      renderPaths();
-      recompute();
+      if (!editing()) setTool('select');
+      afterEdit();
     } catch (err) {
       pathsNote.textContent = `Could not import: ${err instanceof Error ? err.message : err}`;
     }
