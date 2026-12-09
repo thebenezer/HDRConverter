@@ -53,6 +53,26 @@ To unpack: `A > 0` means object, so the color is `RGB`; otherwise GI is `G` and 
   rounds down to 0 and gets read as background.
 - All images must have the same size.
 
+### Alpha prep (optional step on the same page)
+
+Builds the greyscale alpha from an **ID map**:
+
+- The ID colors are detected automatically. Anti-aliased edge blends and near-duplicate
+  shades are merged into the nearest real ID color; the "Merge similar colors" slider
+  sets the tolerance (0 lists every exact color).
+- **Pick color** (I): click a region to select its ID color, highlighted in magenta, then
+  set its grey value (0–255). Shortcuts: All 0, All 255, Only selected.
+- **Draw path** (P): click to add points; click the first point, double-click or press
+  Enter to close. Backspace removes the last point, Esc cancels. Drag a vertex to move
+  it. Each path fills its area with its own grey value on top of the ID colors, later
+  paths on top. Edges are crisp (pixel centers) unless "Anti-aliased edges" is on.
+- **Reference**: upload the original image to overlay it, with a toggle and an opacity
+  slider. It is only for display and never affects the output.
+- View the ID map or the alpha result; zoom with the wheel, pan with Space+drag,
+  right-drag or the Pan tool (H), F to fit.
+- **Use as alpha mask** sends the result to the packer's Alpha slot. It can also be
+  downloaded as an 8-bit greyscale PNG.
+
 ## Develop
 
 ```bash

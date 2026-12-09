@@ -1,5 +1,6 @@
 import '../style.css';
 import './combine.css';
+import { initAlphaPrep } from './alpha-prep';
 import { decodeImage, type Img } from './decode';
 import {
   pack,
@@ -196,6 +197,14 @@ function renderSlot(slot: Slot) {
     root.append(label);
 
     if (slot.id === 'mask') {
+      const make = el('button', 'link-button', 'Create from an ID map…');
+      make.type = 'button';
+      make.addEventListener('click', () => {
+        const prep = document.getElementById('prep') as HTMLDetailsElement;
+        prep.open = true;
+        prep.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      root.append(make);
       if (!slot.img && slot.channel.value === 'auto') {
         root.append(el('p', 'hint', 'Auto: the alpha channel if the image has one, otherwise luminance.'));
       } else if (slot.img && slot.channel.value === 'auto') {
@@ -356,4 +365,15 @@ $('download').addEventListener('click', () => {
   a.download = filenameInput.value.trim().replace(/(\.png)?$/i, '.png') || 'packed.png';
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
+});
+
+// The alpha prep step hands its result straight to the Alpha mask slot.
+initAlphaPrep((img, name) => {
+  const slot = byId('mask');
+  slot.file = new File([], name, { type: 'image/png' });
+  slot.img = img;
+  slot.error = undefined;
+  slot.loading = false;
+  renderSlot(slot);
+  update();
 });

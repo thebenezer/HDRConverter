@@ -48,6 +48,91 @@
         </p>
       </section>
 
+      <details class="prep" id="prep">
+        <summary>
+          <span class="step">Optional step</span>
+          <strong>Prepare the alpha mask from an ID map</strong>
+          <span class="hint">Give ID colors grey values, paint regions with paths, check against the original.</span>
+        </summary>
+        <div class="prep-body">
+          <div class="prep-stage">
+            <div class="prep-toolbar">
+              <div class="segmented" role="radiogroup" aria-label="Tool">
+                <label title="Pick an ID color (I)"><input type="radio" name="prep-tool" value="pick" checked /><span>Pick color</span></label>
+                <label title="Draw a path (P)"><input type="radio" name="prep-tool" value="path" /><span>Draw path</span></label>
+                <label title="Pan (H, or hold Space)"><input type="radio" name="prep-tool" value="pan" /><span>Pan</span></label>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="Show">
+                <label><input type="radio" name="prep-view" value="id" checked /><span>ID map</span></label>
+                <label><input type="radio" name="prep-view" value="alpha" /><span>Alpha result</span></label>
+              </div>
+              <label class="inline-check"><input type="checkbox" id="prep-ref-on" /> Reference</label>
+              <input type="range" id="prep-ref-opacity" min="0" max="100" value="50" aria-label="Reference opacity" title="Reference opacity" />
+              <label class="inline-check"><input type="checkbox" id="prep-paths-on" checked /> Paths</label>
+              <span class="toolbar-spacer"></span>
+              <span id="prep-zoom" class="hint"></span>
+              <button type="button" id="prep-fit" class="secondary">Fit</button>
+            </div>
+            <div class="prep-canvas-wrap" id="prep-wrap">
+              <canvas id="prep-canvas" data-tool="pick"></canvas>
+              <div class="prep-empty" id="prep-empty">Upload an ID map to start →</div>
+            </div>
+            <p class="hint" id="prep-help"></p>
+          </div>
+
+          <aside class="prep-side">
+            <div class="prep-files">
+              <label class="file-row">
+                <span class="file-label">ID map</span>
+                <span class="button small">Choose…</span>
+                <input type="file" id="prep-id-file" accept="image/*" hidden />
+              </label>
+              <div class="hint" id="prep-id-name">No file</div>
+              <label class="file-row">
+                <span class="file-label">Original (reference)</span>
+                <span class="button small secondary-btn">Choose…</span>
+                <input type="file" id="prep-ref-file" accept="image/*" hidden />
+              </label>
+              <div class="hint" id="prep-ref-name">Optional, only shown as an overlay</div>
+            </div>
+
+            <section class="prep-section">
+              <div class="prep-section-head">
+                <h3>ID colors → grey</h3>
+                <div class="mini-actions">
+                  <button type="button" class="link-button" id="prep-all-0">All 0</button>
+                  <button type="button" class="link-button" id="prep-all-255">All 255</button>
+                  <button type="button" class="link-button" id="prep-only-selected" title="Selected color 255, all others 0">Only selected</button>
+                </div>
+              </div>
+              <p class="hint" id="prep-palette-note"></p>
+              <label class="tolerance" title="Colors closer than this (0–255 RGB distance) count as the same ID. 0 lists every exact color.">
+                Merge similar colors
+                <input type="range" id="prep-tolerance" min="0" max="64" value="24" />
+                <output id="prep-tolerance-out">24</output>
+              </label>
+              <div class="palette" id="prep-palette"></div>
+            </section>
+
+            <section class="prep-section">
+              <div class="prep-section-head">
+                <h3>Paths</h3>
+              </div>
+              <div class="path-options">
+                <label>New path value <input type="number" id="prep-new-value" min="0" max="255" value="255" /></label>
+                <label class="inline-check"><input type="checkbox" id="prep-aa" /> Anti-aliased edges</label>
+              </div>
+              <ol class="paths" id="prep-paths"></ol>
+            </section>
+
+            <div class="prep-actions">
+              <button type="button" id="prep-use">Use as alpha mask</button>
+              <button type="button" id="prep-download" class="secondary">Download alpha PNG</button>
+            </div>
+          </aside>
+        </div>
+      </details>
+
       <p class="hint drop-all-hint">
         Tip: drop all four files on the page at once. They are assigned by name
         (<code>refl</code>, <code>gi</code>, <code>caus</code>, <code>alpha</code>/<code>mask</code>).
