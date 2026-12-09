@@ -13,7 +13,12 @@ export interface Anchor {
   inY: number;
   outX: number;
   outY: number;
+  /** How the two handles follow each other; inferred from their shape when unset. */
+  mirror?: Mirror;
 }
+
+/** Figma's vertex mirroring: independent handles, mirrored angle, or mirrored angle and length. */
+export type Mirror = 'none' | 'angle' | 'length';
 
 export type Subpath = Anchor[];
 export type Pt = [number, number];
@@ -104,9 +109,11 @@ export function smoothAnchor(sp: Subpath, i: number, tension = 1) {
   a.inY = a.y - (ty * din * tension) / 3;
   a.outX = a.x + (tx * dout * tension) / 3;
   a.outY = a.y + (ty * dout * tension) / 3;
+  delete a.mirror;
 }
 
 export function makeCorner(a: Anchor) {
+  delete a.mirror;
   a.inX = a.outX = a.x;
   a.inY = a.outY = a.y;
 }
@@ -123,11 +130,23 @@ export function moveAnchor(a: Anchor, x: number, y: number) {
   a.outY += dy;
 }
 
+/** The anchor's mirroring: stored, or inferred from its handles. */
+export function mirrorOf(a: Anchor): Mirror {
+  if (a.mirror) return a.mirror;
+  const li = Math.hypot(a.inX - a.x, a.inY - a.y);
+  const lo = Math.hypot(a.outX - a.x, a.outY - a.y);
+  if (li < 1e-6 || lo < 1e-6) return 'none';
+  const cross = (a.inX - a.x) * (a.outY - a.y) - (a.inY - a.y) * (a.outX - a.x);
+  const dot = (a.inX - a.x) * (a.outX - a.x) + (a.inY - a.y) * (a.outY - a.y);
+  if (dot >= 0 || Math.abs(cross) > 0.02 * li * lo) return 'none';
+  return Math.abs(li - lo) < 0.01 * Math.max(li, lo) ? 'length' : 'angle';
+}
+
 /**
- * Moves one handle. Unless `free`, the opposite handle is rotated to stay
- * collinear (keeping its own length), so smooth points stay smooth.
+ * Moves one handle; the opposite handle follows the mirroring mode
+ * ('angle': opposite direction, own length; 'length': exact reflection).
  */
-export function moveHandle(a: Anchor, which: 'in' | 'out', x: number, y: number, free: boolean) {
+export function moveHandle(a: Anchor, which: 'in' | 'out', x: number, y: number, mode: Mirror) {
   if (which === 'in') {
     a.inX = x;
     a.inY = y;
@@ -135,14 +154,14 @@ export function moveHandle(a: Anchor, which: 'in' | 'out', x: number, y: number,
     a.outX = x;
     a.outY = y;
   }
-  if (free) return;
+  if (mode === 'none') return;
   const [ox, oy] = which === 'in' ? [a.outX, a.outY] : [a.inX, a.inY];
-  const otherLen = Math.hypot(ox - a.x, oy - a.y);
-  if (otherLen < 1e-6) return;
   const dx = x - a.x;
   const dy = y - a.y;
   const len = Math.hypot(dx, dy);
   if (len < 1e-6) return;
+  const otherLen = mode === 'length' ? len : Math.hypot(ox - a.x, oy - a.y);
+  if (otherLen < 1e-6) return;
   const nx = a.x - (dx / len) * otherLen;
   const ny = a.y - (dy / len) * otherLen;
   if (which === 'in') {
@@ -152,6 +171,45 @@ export function moveHandle(a: Anchor, which: 'in' | 'out', x: number, y: number,
     a.inX = nx;
     a.inY = ny;
   }
+}
+
+/** Applies a mirroring mode to an anchor's handles right away (the out handle leads). */
+export function setMirror(a: Anchor, mode: Mirror) {
+  a.mirror = mode;
+  if (mode === 'none') return;
+  const lo = Math.hypot(a.outX - a.x, a.outY - a.y);
+  const li = Math.hypot(a.inX - a.x, a.inY - a.y);
+  if (lo < 1e-6 && li < 1e-6) return;
+  if (lo >= 1e-6) moveHandle(a, 'out', a.outX, a.outY, mode);
+  else moveHandle(a, 'in', a.inX, a.inY, mode);
+}
+
+/**
+ * Bends the segment a→b so the curve passes through (x, y) at parameter t,
+ * starting from the original control points c1, c2 (Figma's segment drag).
+ */
+export function bendSegment(
+  a: Anchor,
+  b: Anchor,
+  t: number,
+  c1: Pt,
+  c2: Pt,
+  x: number,
+  y: number,
+  ma: Mirror = mirrorOf(a),
+  mb: Mirror = mirrorOf(b),
+) {
+  const mt = 1 - t;
+  const p0: Pt = [a.x, a.y];
+  const p3: Pt = [b.x, b.y];
+  const at = (i: 0 | 1) => mt ** 3 * p0[i] + 3 * mt * mt * t * c1[i] + 3 * mt * t * t * c2[i] + t ** 3 * p3[i];
+  const dx = x - at(0);
+  const dy = y - at(1);
+  const s1 = 3 * mt * mt * t;
+  const s2 = 3 * mt * t * t;
+  const k = 1 / (s1 * mt + s2 * t || 1);
+  moveHandle(a, 'out', c1[0] + dx * k * mt, c1[1] + dy * k * mt, ma);
+  moveHandle(b, 'in', c2[0] + dx * k * t, c2[1] + dy * k * t, mb);
 }
 
 // --- SVG ----------------------------------------------------------------------------------
@@ -180,6 +238,11 @@ export function toPathData(subpaths: Subpath[]): string {
 export interface SvgShape {
   subpaths: Subpath[];
   value?: number;
+  /** false for fill="none". */
+  fill: boolean;
+  /** fill-opacity, 0..1. */
+  opacity: number;
+  name?: string;
 }
 
 /**
@@ -247,7 +310,17 @@ export function parseSvg(text: string, width: number, height: number): { shapes:
     }
     subpaths = subpaths.filter((sp) => sp.length >= 2);
     if (!subpaths.length) continue;
-    shapes.push({ subpaths, value: readValue(el) });
+    const style = el.getAttribute('style') ?? '';
+    const fillAttr = (el.getAttribute('fill') ?? style.match(/fill\s*:\s*([^;]+)/)?.[1] ?? '').trim().toLowerCase();
+    const opAttr = el.getAttribute('fill-opacity') ?? style.match(/fill-opacity\s*:\s*([^;]+)/)?.[1];
+    const opacity = opAttr != null && isFinite(parseFloat(opAttr)) ? Math.max(0, Math.min(1, parseFloat(opAttr))) : 1;
+    shapes.push({
+      subpaths,
+      value: readValue(el),
+      fill: fillAttr !== 'none' && el.getAttribute('data-fill') !== 'none',
+      opacity,
+      name: el.getAttribute('data-name') ?? el.getAttribute('id') ?? undefined,
+    });
   }
   return { shapes, warnings: [...warnings] };
 }

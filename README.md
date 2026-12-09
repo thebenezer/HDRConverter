@@ -62,21 +62,29 @@ Builds the greyscale alpha from an **ID map**:
   sets the tolerance (0 lists every exact color).
 - **Pick color** (I): click a region to select its ID color, highlighted in magenta, then
   set its grey value (0–255). Shortcuts: All 0, All 255, Only selected.
-- **Pen** (P), a Bézier pen: click for a corner point, click and drag for a smooth point
-  with curve handles. Click the first point, double-click or press Enter to close;
-  Backspace removes the last point, Esc cancels. When not drawing, hovering a path's
-  line shows a "+": click there to add a point (and drag right away to move it).
-- **Select** (V): click a point to select it, Shift-click to add or remove points, drag
-  on empty space to box-select points (across paths), click a line or inside a shape to
-  select the whole path, Ctrl/Cmd+A selects all points. Drag to move the selection
-  (Shift keeps it horizontal/vertical), arrow keys nudge by 1 px (Shift: 10 px). Drag a
-  handle to bend a curve (handles stay mirrored; Alt moves one on its own).
-  Double-click a line to add a point, a point to switch corner ↔ smooth. Delete removes
-  the selected points. A floating bar acts on the selection: Corner, Smooth,
-  "Add N points" (halfway between neighbouring selected points) and Delete.
-  Each path fills its area with its own grey value on top of the ID colors, later paths
-  on top; subpaths (holes) use the even-odd rule. Edges are crisp (pixel centers) unless
-  "Anti-aliased edges" is on. The eye icon in the path list turns a path off.
+- **Vector editing works like Figma.** Layers are listed on the left; the Design panel on
+  the right shows the selection; tools sit in a floating bar on the canvas.
+  - **Move** (V): click a path (its line or inside) to select it, Shift to add, drag on
+    empty space to box-select. Drag to move; drag the box handles to scale (Shift keeps
+    the ratio, Alt scales from the center). X / Y / W / H can be typed in the Design panel.
+    Ctrl/⌘+D duplicates, Delete removes, arrows nudge (Shift: 10 px).
+  - **Edit points**: double-click a path (or press Enter, or the pencil in the Design
+    panel). Click / Shift-click / box-select points and drag them; drag a line to bend it;
+    double-click a line to add a point and a point to switch corner ↔ smooth. The Design
+    panel sets the point type, the handle mirroring (none, angle, angle and length; Alt
+    while dragging a handle breaks it), adds points between selected neighbours and deletes.
+    Done, Enter or Esc leaves edit mode.
+  - **Pen** (P): click for corners, drag for curves; close on the first point, by
+    double-click or Enter. On a selected path's line the pen adds a point. While editing a
+    path, the pen draws an extra part of it (an island or, with the even-odd rule, a hole).
+  - **Snapping**: hold ⌘ (Mac) or Ctrl while moving, scaling, dragging handles or placing
+    pen points to snap to other points, segment midpoints and the image's corners, edges
+    and center, or to line up with them horizontally / vertically (red guides).
+  - **Fill** (Design panel): each path's fill has a grey value (0–255) and an opacity; it
+    is painted over the ID colors with that opacity. Remove the fill (−) to keep a path as
+    a guide that doesn't change the alpha; the eye in Layers hides a path entirely.
+  - **Layers**: drag to reorder (top of the list is painted last), double-click a name to
+    rename.
 - **Trace** (T): click a region to outline it (the connected area of that ID color)
   as a new editable path. "Trace" in the color list outlines every region of that color,
   holes included. Options: *Simplify* (how far the outline may stray from the pixel edge;
