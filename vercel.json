@@ -18,7 +18,7 @@
       ]
     },
     {
-      "source": "/(assets|ffmpeg)/(.*)",
+      "source": "/(assets|ffmpeg|basis)/(.*)",
       "headers": [
         {
           "key": "Cache-Control",

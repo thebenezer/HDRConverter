@@ -102,6 +102,48 @@ Builds the greyscale alpha from an **ID map**:
 - **Use as alpha mask** sends the result to the packer's Alpha slot. It can also be
   downloaded as an 8-bit greyscale PNG.
 
+## KTX2 Studio — `ktx.html`
+
+Convert PNG, JPEG and WebP images to KTX2 GPU textures, or open `.ktx2` files to inspect
+them. Everything runs locally in a Web Worker with the Basis Universal 2.50 encoder/transcoder
+(WebAssembly, from the `ktx2-encoder` package).
+
+**Convert**
+
+- Formats: ETC1S (BasisLZ), UASTC LDR 4×4 (+ RDO, Zstd), XUASTC LDR (4×4 … 12×12),
+  ASTC LDR, XUBC7, UASTC HDR 4×4, HDR 6×6 / 6×6 intermediate, and uncompressed
+  (R/RG/RGBA, 8 or 16 bit, optional Zstd or Zlib, lossless).
+- Presets for common cases (color texture, small download, normal map, data/masks,
+  lossless, photo, HDR), plus every setting by hand: quality / effort, sRGB or linear,
+  normal-map mode, mipmaps (filter, wrap, smallest level), max size, power-of-two or
+  multiple-of-4 resizing, flip Y (writes `KTXorientation`), alpha handling, channel
+  swizzle, and custom key/value metadata. **Expert options** expose ETC1S, UASTC RDO,
+  XUASTC/ASTC and HDR tuning.
+- Each setting has an ⓘ tooltip that explains it, with links to the specs and docs.
+- Live preview re-encodes as you change settings (paused automatically if an encode takes
+  longer than ~6 s). Compare Original / KTX2 / Split / Difference, per channel. Stats show
+  file size, bits per pixel, GPU memory, PSNR and encode time.
+- **Convert all** encodes several images in parallel workers; download one `.ktx2` or all as
+  a `.zip`.
+
+**Inspect**
+
+- Shows the decoded texture (any mip level, layer or face; per channel; exposure for HDR)
+  and the container details: codec, VkFormat, supercompression, DFD colour model /
+  primaries / transfer, block size, orientation, per-level sizes, GPU memory estimate and
+  key/value data. Basis files and uncompressed formats can be previewed; other block
+  formats (BC*, ETC2 written by other tools) show their info only.
+
+**Notes**
+
+- The encoder is single-threaded WebAssembly, so big textures with high effort are slow
+  (a 1024×768 UASTC encode takes ~5 s; XUASTC/ASTC at high effort can take much longer).
+- XUASTC, XUBC7 and HDR 6×6 intermediate are new Basis 2.x formats; older loaders
+  (e.g. three.js's bundled transcoder, ktx-parse) can't read them yet. ETC1S, UASTC and
+  UASTC HDR 4×4 files load in three.js `KTX2Loader`.
+- Code lives in `src/ktx/` (`ktx2.ts` container reader/writer, `worker.ts` encoder worker,
+  `settings.ts` options and help text, `prepare.ts` resizing/raw formats, `main.ts` UI).
+
 ## Develop
 
 ```bash
@@ -109,8 +151,9 @@ npm install
 npm run dev
 ```
 
-`predev` / `prebuild` copy the ffmpeg.wasm core files from `node_modules` to
-`public/ffmpeg/` (git-ignored), so they are served unmodified.
+`predev` / `prebuild` run `scripts/copy-wasm.mjs`, which copies the ffmpeg.wasm core files
+to `public/ffmpeg/` and the Basis Universal encoder to `public/basis/<version>/` (both
+git-ignored), so they are served unmodified.
 
 ## Build
 
@@ -127,7 +170,7 @@ Import the repository in Vercel (or run `vercel`). `vercel.json` already sets:
 - `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`,
   which make the page cross-origin isolated so the multithreaded ffmpeg core can use
   `SharedArrayBuffer`;
-- long-lived caching for `/assets` and the versioned `/ffmpeg` files.
+- long-lived caching for `/assets` and the versioned `/ffmpeg` and `/basis` files.
 
 ## Notes and limits
 

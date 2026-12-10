@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Convert PNG, JPEG and WebP to KTX2 GPU textures with Basis Universal, and inspect KTX2 files, locally in your browser." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>KTX2 Studio</title>
+  </head>
+  <body class="cp kx">
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" /><path d="M17 8l-5-5-5 5M12 3v12" /></symbol>
+        <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" /><path d="M7 10l5 5 5-5M12 15V3" /></symbol>
+        <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12" /></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6" /></symbol>
+        <symbol id="i-fit" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 00-2 2v3M21 8V5a2 2 0 00-2-2h-3M3 16v3a2 2 0 002 2h3M16 21h3a2 2 0 002-2v-3" /></symbol>
+        <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+        <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" /></symbol>
+        <symbol id="i-cube" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z" /><path d="M3.3 7L12 12l8.7-5M12 22V12" /></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4l14 8-14 8z" /></symbol>
+        <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" /></symbol>
+        <symbol id="i-open" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3" /></symbol>
+        <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" /></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5" /></symbol>
+      </defs>
+    </svg>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>HDR Tools</a>
+        <nav class="tabs" aria-label="Pages">
+          <a href="./">HDR → SDR</a>
+          <a href="./combine.html">Texture Packer</a>
+          <a href="./ktx.html" aria-current="page">KTX2</a>
+        </nav>
+        <span class="topbar-note">Runs locally · nothing is uploaded</span>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="hero">
+        <div>
+          <h1>KTX2 Studio</h1>
+          <p class="lede">
+            Turn PNG, JPEG and WebP images into <strong>GPU-ready KTX2 textures</strong> with the Basis Universal encoder, or open
+            <code>.ktx2</code> files to see what's inside.
+          </p>
+        </div>
+        <div class="segmented mode-switch" role="radiogroup" aria-label="Mode">
+          <label><input type="radio" name="mode" value="convert" checked /><span>Convert</span></label>
+          <label><input type="radio" name="mode" value="inspect" /><span>Inspect</span></label>
+        </div>
+      </section>
+
+      <details class="card guide" id="guide">
+        <summary>
+          <svg class="icon" aria-hidden="true"><use href="#i-cube" /></svg>
+          <span>Which format should I use?</span>
+          <svg class="icon chevron-lg" aria-hidden="true"><use href="#i-chevron" /></svg>
+        </summary>
+        <div class="guide-body">
+          <table class="guide-table">
+            <thead>
+              <tr><th>Format</th><th>Download</th><th>GPU memory</th><th>Quality</th><th>Use for</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>ETC1S</strong></td><td>Smallest</td><td>4–8 bpp</td><td>Low–medium</td><td>Backgrounds, UI, secondary textures, large worlds</td></tr>
+              <tr><td><strong>UASTC</strong> + RDO + Zstd</td><td>Medium</td><td>8 bpp</td><td>High</td><td>Hero textures, base color, normal maps, data maps</td></tr>
+              <tr><td><strong>XUASTC</strong> <span class="pill">2.x</span></td><td>Very small</td><td>0.9–8 bpp</td><td>Scales with block size</td><td>Photos and large textures, when you control the loader</td></tr>
+              <tr><td><strong>ASTC</strong> native</td><td>Large</td><td>0.9–8 bpp</td><td>Scales with block size</td><td>Mobile/Apple-only apps</td></tr>
+              <tr><td><strong>UASTC HDR</strong></td><td>Large</td><td>8 bpp</td><td>High (HDR)</td><td>Skyboxes, light maps, emissive</td></tr>
+              <tr><td><strong>Uncompressed</strong></td><td>Varies (Zstd)</td><td>8–64 bpp</td><td>Exact</td><td>Packed textures, lookup tables, anything that must be bit-exact</td></tr>
+            </tbody>
+          </table>
+          <p class="hint">
+            bpp = bits per pixel. A 2048² texture is 16 MB uncompressed RGBA8, 4 MB at 8 bpp. Mipmaps add about a third.
+            Learn more: <a href="https://github.com/KhronosGroup/3D-Formats-Guidelines/blob/main/KTXArtistGuide.md" target="_blank" rel="noopener noreferrer">KTX artist guide</a>
+            · <a href="https://github.com/BinomialLLC/basis_universal#readme" target="_blank" rel="noopener noreferrer">Basis Universal</a>
+            · <a href="https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html" target="_blank" rel="noopener noreferrer">KTX 2.0 spec</a>
+          </p>
+        </div>
+      </details>
+
+      <!-- Convert ------------------------------------------------------------------------------ -->
+      <section class="card ws" id="convert" aria-label="Convert images to KTX2">
+        <div class="editor">
+          <div class="editor-bar">
+            <div class="segmented" role="radiogroup" aria-label="Preview" id="cv-compare">
+              <label title="The prepared source image"><input type="radio" name="cv-compare" value="a" /><span>Original</span></label>
+              <label title="The KTX2 file decoded again"><input type="radio" name="cv-compare" value="b" checked /><span>KTX2</span></label>
+              <label title="Drag the divider to compare"><input type="radio" name="cv-compare" value="split" /><span>Split</span></label>
+              <label title="Absolute difference, amplified"><input type="radio" name="cv-compare" value="diff" /><span>Difference</span></label>
+            </div>
+            <label class="diff-gain" id="cv-gain-wrap" hidden title="Amplifies the difference so small errors are visible">
+              ×<select id="cv-gain"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option><option>32</option></select>
+            </label>
+            <span class="bar-sep"></span>
+            <div class="segmented channels" role="radiogroup" aria-label="Channels" id="cv-channel"></div>
+            <span class="toolbar-spacer"></span>
+            <span class="zoom-readout" id="cv-zoom">100%</span>
+            <button class="icon-btn" id="cv-fit" title="Fit (F) · double-click the image for 1:1" aria-label="Fit to view"><svg class="icon"><use href="#i-fit" /></svg></button>
+          </div>
+          <div class="editor-main">
+            <aside class="panel-left" aria-label="Images">
+              <section class="insp-section">
+                <div class="insp-head">
+                  <h3>Images</h3>
+                  <label class="icon-btn small" title="Add images" aria-label="Add images">
+                    <svg class="icon"><use href="#i-plus" /></svg>
+                    <input type="file" id="cv-file" accept="image/png,image/jpeg,image/webp,image/avif,image/gif,image/bmp" multiple hidden />
+                  </label>
+                </div>
+                <p class="hint">PNG, JPEG or WebP. Settings apply to every image.</p>
+              </section>
+              <ul class="kx-files" id="cv-files"></ul>
+              <div class="panel-foot">
+                <button id="cv-convert-all" class="secondary" disabled>
+                  <svg class="icon"><use href="#i-play" /></svg>Convert all
+                </button>
+                <button id="cv-download-all" class="secondary" disabled title="Download every converted file as a .zip">
+                  <svg class="icon"><use href="#i-download" /></svg>.zip
+                </button>
+              </div>
+            </aside>
+
+            <div class="stage">
+              <div class="kx-canvas-wrap" id="cv-wrap">
+                <canvas id="cv-canvas"></canvas>
+                <label class="kx-empty" id="cv-empty" for="cv-file">
+                  <svg class="icon big" aria-hidden="true"><use href="#i-upload" /></svg>
+                  <strong>Drop images here</strong>
+                  <span>or click to choose PNG, JPEG or WebP files</span>
+                </label>
+                <div class="kx-busy" id="cv-busy" hidden>
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span id="cv-busy-text">Encoding…</span>
+                  <button class="chip-btn" id="cv-stop"><svg class="icon"><use href="#i-stop" /></svg>Stop</button>
+                </div>
+              </div>
+              <div class="status-bar">
+                <span id="cv-help">Scroll to zoom · drag to pan · <kbd>F</kbd> fit · double-click 1:1</span>
+                <span class="coords" id="cv-pixel"></span>
+              </div>
+            </div>
+
+            <aside class="panel-right" id="cv-settings" aria-label="KTX2 settings"></aside>
+          </div>
+        </div>
+
+        <div class="result-bar" id="cv-result" hidden>
+          <dl class="stats" id="cv-stats"></dl>
+          <div class="result-actions">
+            <input type="text" id="cv-filename" aria-label="File name" spellcheck="false" />
+            <button class="secondary" id="cv-inspect" title="Open this file in the inspector"><svg class="icon"><use href="#i-open" /></svg>Inspect</button>
+            <button id="cv-download"><svg class="icon"><use href="#i-download" /></svg>Download .ktx2</button>
+          </div>
+        </div>
+        <p class="error-box" id="cv-error" role="alert" hidden></p>
+      </section>
+
+      <!-- Inspect ------------------------------------------------------------------------------ -->
+      <section class="card ws" id="inspect" aria-label="Inspect KTX2 files" hidden>
+        <div class="editor">
+          <div class="editor-bar">
+            <div class="segmented channels" role="radiogroup" aria-label="Channels" id="in-channel"></div>
+            <span class="bar-sep"></span>
+            <label class="bar-field" id="in-level-wrap">Mip <select id="in-level"></select></label>
+            <label class="bar-field" id="in-layer-wrap" hidden>Layer <select id="in-layer"></select></label>
+            <label class="bar-field" id="in-face-wrap" hidden>Face <select id="in-face"></select></label>
+            <label class="bar-field" id="in-exposure-wrap" hidden title="HDR exposure in stops">
+              Exposure <input type="range" id="in-exposure" min="-8" max="8" step="0.25" value="0" class="mini-range" /><output id="in-exposure-out">0</output>
+            </label>
+            <span class="toolbar-spacer"></span>
+            <span class="zoom-readout" id="in-zoom">100%</span>
+            <button class="icon-btn" id="in-fit" title="Fit (F) · double-click the image for 1:1" aria-label="Fit to view"><svg class="icon"><use href="#i-fit" /></svg></button>
+          </div>
+          <div class="editor-main">
+            <aside class="panel-left" aria-label="KTX2 files">
+              <section class="insp-section">
+                <div class="insp-head">
+                  <h3>KTX2 files</h3>
+                  <label class="icon-btn small" title="Open .ktx2 files" aria-label="Open KTX2 files">
+                    <svg class="icon"><use href="#i-plus" /></svg>
+                    <input type="file" id="in-file" accept=".ktx2,image/ktx2" multiple hidden />
+                  </label>
+                </div>
+                <p class="hint">Files stay on your device.</p>
+              </section>
+              <ul class="kx-files" id="in-files"></ul>
+            </aside>
+            <div class="stage">
+              <div class="kx-canvas-wrap" id="in-wrap">
+                <canvas id="in-canvas"></canvas>
+                <label class="kx-empty" id="in-empty" for="in-file">
+                  <svg class="icon big" aria-hidden="true"><use href="#i-cube" /></svg>
+                  <strong>Drop .ktx2 files here</strong>
+                  <span>or click to open</span>
+                </label>
+                <div class="kx-busy" id="in-busy" hidden><span class="spinner" aria-hidden="true"></span><span>Decoding…</span></div>
+              </div>
+              <div class="status-bar">
+                <span id="in-help">Shows stored values · scroll to zoom · drag to pan</span>
+                <span class="coords" id="in-pixel"></span>
+              </div>
+            </div>
+            <aside class="panel-right" id="in-info" aria-label="File details"></aside>
+          </div>
+        </div>
+        <p class="error-box" id="in-error" role="alert" hidden></p>
+      </section>
+    </main>
+    <script type="module" src="/src/ktx/main.ts"></script>
+  </body>
+</html>

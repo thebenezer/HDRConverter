@@ -4,20 +4,22 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "predev": "node scripts/copy-ffmpeg.mjs",
+    "predev": "node scripts/copy-wasm.mjs",
     "dev": "vite",
-    "prebuild": "node scripts/copy-ffmpeg.mjs",
+    "prebuild": "node scripts/copy-wasm.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@bokuweb/zstd-wasm": "^0.0.28",
     "@ffmpeg/core": "^0.12.10",
     "@ffmpeg/core-mt": "^0.12.10",
     "@ffmpeg/ffmpeg": "^0.12.15",
     "@ffmpeg/util": "^0.12.2",
     "exifr": "^7.1.3",
     "fast-png": "^8.0.0",
-    "heic-to": "^1.6.7"
+    "heic-to": "^1.6.7",
+    "ktx2-encoder": "^0.6.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2",
